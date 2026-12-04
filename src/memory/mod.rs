@@ -164,6 +164,10 @@ pub struct ListArgs {
     #[arg(long, default_value_t = 50)]
     pub limit: usize,
 
+    /// Skip automatic incremental sync when index is stale
+    #[arg(long)]
+    pub no_sync: bool,
+
     /// Output JSON
     #[arg(long)]
     pub json: bool,
@@ -227,6 +231,10 @@ pub struct FtsArgs {
     #[arg(long, default_value_t = 32)]
     pub snippet_tokens: usize,
 
+    /// Skip automatic incremental sync when index is stale
+    #[arg(long)]
+    pub no_sync: bool,
+
     /// Output JSON
     #[arg(long)]
     pub json: bool,
@@ -261,6 +269,10 @@ pub struct ReadArgs {
     #[arg(long, default_value_t = 32768)]
     pub max_chars: usize,
 
+    /// Skip automatic incremental sync when index is stale
+    #[arg(long)]
+    pub no_sync: bool,
+
     /// Output JSON
     #[arg(long)]
     pub json: bool,
@@ -282,6 +294,10 @@ pub struct SqlArgs {
     /// Maximum serialized characters to return
     #[arg(long, default_value_t = 32768)]
     pub max_chars: usize,
+
+    /// Skip automatic incremental sync when index is stale
+    #[arg(long)]
+    pub no_sync: bool,
 
     /// Output JSON
     #[arg(long)]

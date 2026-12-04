@@ -269,6 +269,7 @@ struct ListResponse {
 }
 
 pub fn run_list(args: ListArgs) -> Result<(), String> {
+    super::sync::maybe_auto_sync(args.db.as_deref(), args.no_sync);
     let db_path = args.db.unwrap_or_else(default_db_path);
     let conn = open_read(&db_path)?;
     let date_range = build_date_range(
@@ -542,6 +543,7 @@ fn parse_weights(raw: Option<&str>) -> Result<(f64, f64, f64), String> {
 }
 
 pub fn run_fts(args: FtsArgs) -> Result<(), String> {
+    super::sync::maybe_auto_sync(args.db.as_deref(), args.no_sync);
     let db_path = args.db.unwrap_or_else(default_db_path);
     let conn = open_read(&db_path)?;
     let fts_mode = read_fts_mode(&conn)?;
@@ -806,6 +808,7 @@ fn resolve_session_id(conn: &Connection, input: &str) -> Result<String, String> 
 }
 
 pub fn run_read(args: ReadArgs) -> Result<(), String> {
+    super::sync::maybe_auto_sync(args.db.as_deref(), args.no_sync);
     let db_path = args.db.unwrap_or_else(default_db_path);
     let conn = open_read(&db_path)?;
     let session_id = resolve_session_id(&conn, &args.session_id)?;
@@ -1035,6 +1038,7 @@ fn sqlite_val_to_json(v: ValueRef<'_>) -> serde_json::Value {
 }
 
 pub fn run_sql(args: SqlArgs) -> Result<(), String> {
+    super::sync::maybe_auto_sync(args.db.as_deref(), args.no_sync);
     let db_path = args.db.unwrap_or_else(default_db_path);
     let sql = validate_readonly_sql(&args.sql)?;
     let conn = open_read(&db_path)?;

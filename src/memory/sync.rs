@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use rusqlite::{Connection, params};
@@ -551,6 +551,123 @@ fn commit_chunk(
 }
 
 pub fn run_sync(args: SyncArgs) -> Result<(), String> {
+    let json = args.json;
+    let summary = run_sync_inner(args)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Synced {} files ({} unchanged, {} noise-skipped, {} errors, +{} turns) in {:.2}s -> {} ({:.1} MB, fts_mode={}, cap={})",
+            summary.files_synced,
+            summary.files_skipped_unchanged,
+            summary.files_skipped_noise,
+            summary.files_errored,
+            summary.turns_added,
+            summary.elapsed_ms as f64 / 1000.0,
+            summary.db_path,
+            summary.db_size_bytes as f64 / (1024.0 * 1024.0),
+            summary.fts_mode,
+            summary.tool_result_cap
+        );
+    }
+    Ok(())
+}
+
+/// Automatically run a quiet incremental sync against the default DB when `last_synced_at`
+/// is older than `SEARCH_SESSIONS_SYNC_TTL` (default 300s = 5 min).
+/// Skips when `--no-sync` is passed, when a custom `--db` path is given, or when another
+/// sync holds the lockfile. Fails open (warns to stderr) in read-only sandboxes.
+pub fn maybe_auto_sync(db_override: Option<&Path>, no_sync: bool) {
+    if no_sync || db_override.is_some() {
+        return;
+    }
+    let ttl_secs: u64 = std::env::var("SEARCH_SESSIONS_SYNC_TTL")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(300);
+    if ttl_secs == 0 {
+        return;
+    }
+
+    let db_path = default_db_path();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut fts_mode = FtsMode::Weighted;
+    let mut tool_result_cap = 16384usize;
+
+    if db_path.exists() {
+        if let Ok(conn) = super::db::open_read(&db_path) {
+            let last_sync: u64 = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'last_synced_at'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if now_secs.saturating_sub(last_sync) < ttl_secs {
+                return;
+            }
+            if let Ok(m) = super::db::read_fts_mode(&conn) {
+                fts_mode = m;
+            }
+            if let Ok(cap_s) = conn.query_row(
+                "SELECT value FROM meta WHERE key = 'tool_result_cap'",
+                [],
+                |r| r.get::<_, String>(0),
+            ) && let Ok(cap) = cap_s.parse::<usize>()
+            {
+                tool_result_cap = cap;
+            }
+        }
+    }
+
+    // Best-effort non-blocking lockfile to prevent concurrent stampedes across subagents
+    let lock_path = db_path.with_extension("sqlite.sync.lock");
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(&lock_path)
+        && let Ok(mtime) = meta.modified()
+        && SystemTime::now()
+            .duration_since(mtime)
+            .is_ok_and(|age| age.as_secs() > 180)
+    {
+        let _ = fs::remove_file(&lock_path);
+    }
+    let Ok(_lock_file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    else {
+        return;
+    };
+
+    let res = run_sync_inner(SyncArgs {
+        db: Some(db_path),
+        harness: Vec::new(),
+        fts_mode,
+        tool_result_cap,
+        since_days: None,
+        file_list: None,
+        rebuild: false,
+        json: false,
+    });
+    let _ = fs::remove_file(&lock_path);
+
+    if let Err(e) = res {
+        eprintln!("NOTE: auto-sync skipped ({e}); querying existing index.");
+    }
+}
+
+fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
     let start = Instant::now();
     let db_path = args.db.unwrap_or_else(default_db_path);
     let mut conn = open_write(&db_path, args.fts_mode, args.tool_result_cap, args.rebuild)?;
@@ -752,12 +869,22 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
         }
     }
 
+    // Record last_synced_at (Unix seconds) for auto-sync freshness checks
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_synced_at', ?1)",
+        params![now_secs.to_string()],
+    );
+
     // Checkpoint WAL so DB size reflects persisted state cleanly
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     let db_size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
     let elapsed_ms = start.elapsed().as_millis();
 
-    let summary = SyncSummary {
+    Ok(SyncSummary {
         db_path: db_path.display().to_string(),
         fts_mode: args.fts_mode.as_str().to_string(),
         tool_result_cap: args.tool_result_cap,
@@ -769,28 +896,5 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
         turns_added,
         elapsed_ms,
         db_size_bytes,
-    };
-
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!(
-            "Synced {} files ({} unchanged, {} noise-skipped, {} errors, +{} turns) in {:.2}s -> {} ({:.1} MB, fts_mode={}, cap={})",
-            summary.files_synced,
-            summary.files_skipped_unchanged,
-            summary.files_skipped_noise,
-            summary.files_errored,
-            summary.turns_added,
-            summary.elapsed_ms as f64 / 1000.0,
-            summary.db_path,
-            summary.db_size_bytes as f64 / (1024.0 * 1024.0),
-            summary.fts_mode,
-            summary.tool_result_cap
-        );
-    }
-
-    Ok(())
+    })
 }
