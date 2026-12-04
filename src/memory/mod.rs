@@ -89,6 +89,8 @@ pub enum MemoryCommand {
     Sql(SqlArgs),
     /// Show index statistics (counts, sizes, FTS mode)
     Stats(StatsArgs),
+    /// Prune already-indexed skill/hook/heartbeat boilerplate and noise sessions in-place
+    Prune(PruneArgs),
 }
 
 #[derive(Args, Debug)]
@@ -211,8 +213,12 @@ pub struct FtsArgs {
     #[arg(long)]
     pub date: Option<String>,
 
-    /// Exclude subagent sessions
+    /// Include subagent sessions in search results (hidden by default, matching `list`)
     #[arg(long)]
+    pub include_subagents: bool,
+
+    /// Deprecated no-op (subagents are now excluded by default; use --include-subagents to include)
+    #[arg(long, hide = true)]
     pub no_subagents: bool,
 
     /// Optional BM25 column weights for weighted mode: prose,tool,thinking (default: 10.0,2.0,1.0)
@@ -220,12 +226,20 @@ pub struct FtsArgs {
     pub weights: Option<String>,
 
     /// Maximum hits to return
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = 15)]
     pub limit: usize,
 
     /// Maximum hits returned per session (0 = unlimited; ignored when --session is passed)
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 1)]
     pub per_session: usize,
+
+    /// Disable low-signal tool_result/thinking tail cutoff when prose hits exist
+    #[arg(long)]
+    pub all: bool,
+
+    /// Include extra fields such as resume_cmd in JSON output
+    #[arg(long)]
+    pub verbose: bool,
 
     /// Maximum tokens per FTS5 snippet
     #[arg(long, default_value_t = 32)]
@@ -310,6 +324,25 @@ pub struct StatsArgs {
     #[arg(long)]
     pub db: Option<PathBuf>,
 
+    /// Scan full turn content for exact byte sizes and truncation counts (slower on multi-GB DBs)
+    #[arg(long)]
+    pub detailed: bool,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct PruneArgs {
+    /// SQLite database path
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Report how many sessions/turns would be pruned without modifying the database
+    #[arg(long)]
+    pub dry_run: bool,
+
     /// Output JSON
     #[arg(long)]
     pub json: bool,
@@ -323,5 +356,6 @@ pub fn dispatch(cmd: MemoryCommand) -> Result<(), String> {
         MemoryCommand::Read(args) => db::run_read(args),
         MemoryCommand::Sql(args) => db::run_sql(args),
         MemoryCommand::Stats(args) => db::run_stats(args),
+        MemoryCommand::Prune(args) => db::run_prune(args),
     }
 }

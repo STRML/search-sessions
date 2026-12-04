@@ -204,6 +204,108 @@ pub fn sanitize_text(s: &str) -> String {
     }
 }
 
+/// Remove inline `<system-reminder>...</system-reminder>` blocks injected into
+/// Claude Code user messages and tool results so they do not pollute FTS5 or snippets.
+pub fn strip_system_reminders(s: &str) -> String {
+    if !s.contains("<system-reminder>") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("<system-reminder>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<system-reminder>".len()..];
+        if let Some(end) = after.find("</system-reminder>") {
+            rest = &after[end + "</system-reminder>".len()..];
+        } else {
+            // Unclosed tag: drop remainder
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Strip Antigravity `<USER_REQUEST>...</USER_REQUEST>`, `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>`,
+/// and `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>` envelopes so user prose and snippets are clean.
+pub fn strip_agy_envelope(s: &str) -> String {
+    let trimmed = s.trim();
+    if let Some(after_open) = trimmed.strip_prefix("<USER_REQUEST>") {
+        if let Some(end) = after_open.find("</USER_REQUEST>") {
+            return after_open[..end].trim().to_string();
+        }
+        return after_open.trim().to_string();
+    }
+    let mut out = trimmed.to_string();
+    for (open, close) in [
+        ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+        ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
+    ] {
+        while let Some(start) = out.find(open) {
+            if let Some(rel_end) = out[start + open.len()..].find(close) {
+                let end = start + open.len() + rel_end + close.len();
+                out.replace_range(start..end, "");
+            } else {
+                out.truncate(start);
+                break;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Returns true for synthetic harness/skill/hook/notification messages that are logged with
+/// `role = "user"` but are not actual user prose (and otherwise flood 10x-weighted FTS5 prose).
+pub fn is_harness_plumbing_user_turn(text: &str) -> bool {
+    let t = text.trim_start();
+    if t.is_empty() {
+        return true;
+    }
+    t.starts_with("Base directory for this skill:")
+        || t.starts_with("# Update Config Skill")
+        || t.starts_with("# AI Multi-Model Plan Review (acpx)")
+        || t.starts_with("# Claude Code Doctor")
+        || t.starts_with("# Building LLM-Powered Applications with Claude")
+        || t.starts_with("<task-notification>")
+        || t.starts_with("<system-reminder>")
+        || t.starts_with("<local-command-caveat>")
+        || t.starts_with("<local-command-stdout>")
+        || t.starts_with("<local-command-stderr>")
+        || t.starts_with("<command-name>")
+        || t.starts_with("[SYSTEM NOTIFICATION - NOT USER INPUT]")
+        || t.starts_with("Stop hook feedback:")
+        || t.starts_with("[Request interrupted by user")
+        || t.starts_with("(Re-invocation of /")
+        || t.starts_with("[cache-warmer]")
+        || t.starts_with("[handback-send-enforce]")
+        || t.starts_with("id-check:")
+        || t.starts_with("[budget notice]")
+        || t.starts_with("<fork-boilerplate>")
+        || t.starts_with("Warning: apply_patch was requested via exec_command.")
+}
+
+/// Returns true for zero-signal heartbeat/keepalive/ack assistant turns (e.g. OMP `.`, `ok`, `NO_REPLY`).
+pub fn is_noop_assistant_turn(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    matches!(
+        t,
+        "."
+            | "ok"
+            | "OK"
+            | "Ok"
+            | "NO_REPLY"
+            | "PONG"
+            | "Waiting."
+            | "Waiting on CI."
+            | "No response requested."
+            | "No change."
+    )
+}
+
 pub fn cap_content(text: String, max_bytes: usize) -> (String, bool) {
     let clean = sanitize_text(&text);
     if max_bytes == 0 || clean.len() <= max_bytes {
@@ -328,8 +430,20 @@ pub fn classify_skip_reason(
             if prev.starts_with("[SUGGESTION MODE:")
                 || prev.starts_with("Your task is to create a detailed summary of the conversation")
                 || prev.starts_with("Generate a 3-5 word title")
+                || (prev.starts_with("<teammate-message") && prev.contains("\"shutdown_request\""))
             {
                 return Some("claude:ui_plumbing");
+            }
+            if prev == "Reply PONG"
+                || prev.starts_with("Reply PONG")
+                || prev == "Warmup"
+            {
+                return Some("claude:probe");
+            }
+            if prev.starts_with("Run sync-krisp")
+                || prev.contains("name: daily-briefing")
+            {
+                return Some("claude:cron");
             }
             if prev.starts_with("Review this change for security vulnerabilities")
                 || prev.starts_with("You previously flagged these candidate vulnerabilities:")
@@ -341,6 +455,12 @@ pub fn classify_skip_reason(
                 || prev.contains("You are The Skeptic")
                 || prev.starts_with("You are a senior engineer reviewing")
                 || prev.starts_with("READ-ONLY: Do not write, edit, or create any file")
+                || prev.starts_with("Establish the scope of a code review.")
+                || prev.starts_with("You are an adversarial fact-checker.")
+                || prev.starts_with("`minimal prompt → single careful diff pass")
+                || prev.starts_with("You are reviewing one task's implementation:")
+                || (prev.starts_with("Review target:") && prev.contains("minimal prompt"))
+                || (prev.starts_with("<teammate-message") && prev.contains("You are The "))
             {
                 return Some("claude:review_seat");
             }
@@ -352,6 +472,8 @@ pub fn classify_skip_reason(
             if prev.starts_with("You are The ")
                 || prev.starts_with("Adversarial review")
                 || prev.starts_with("You are a strict senior")
+                || prev.starts_with("You are a senior engineer reviewing")
+                || prev.starts_with("You are a test reviewer")
                 || prev.starts_with("Review the current code changes")
                 || prev.starts_with("READ-ONLY: Do not write")
                 || prev.starts_with("You are a scoped re-reviewer")
@@ -389,13 +511,10 @@ pub fn classify_skip_reason(
 
 fn is_preview_worthy_user_text(text: &str) -> bool {
     let t = text.trim_start();
-    if t.is_empty() {
+    if t.is_empty() || is_harness_plumbing_user_turn(t) {
         return false;
     }
-    !(t.starts_with("<system-reminder>")
-        || t.starts_with("<local-command-caveat>")
-        || t.starts_with("<command-name>")
-        || t.starts_with("<environment_context>")
+    !(t.starts_with("<environment_context>")
         || t.starts_with("<permissions instructions>")
         || t.starts_with("<skills_instructions>")
         || t.starts_with("# AGENTS.md")
@@ -536,6 +655,7 @@ pub fn parse_claude_file(
     let mut updated_at: Option<String> = None;
     let mut preview: Option<String> = None;
     let mut turns: Vec<ParsedTurn> = Vec::new();
+    let mut tool_id_to_name: HashMap<String, String> = HashMap::new();
 
     let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     if seek_pos > 0 {
@@ -608,7 +728,11 @@ pub fn parse_claude_file(
                 }
                 continue;
             }
-            "user" | "assistant" => {}
+            "user" | "assistant" => {
+                if record.get("isMeta").and_then(|v| v.as_bool()) == Some(true) {
+                    continue;
+                }
+            }
             _ => continue,
         }
 
@@ -652,11 +776,17 @@ pub fn parse_claude_file(
 
         match content {
             Value::String(s) => {
-                let clean = sanitize_text(s);
+                let clean = strip_system_reminders(&sanitize_text(s));
                 if !clean.trim().is_empty() {
-                    if rec_type == "user" && preview.is_none() && is_preview_worthy_user_text(&clean)
-                    {
-                        preview = Some(make_preview(&clean));
+                    if rec_type == "user" {
+                        if is_harness_plumbing_user_turn(&clean) {
+                            continue;
+                        }
+                        if preview.is_none() && is_preview_worthy_user_text(&clean) {
+                            preview = Some(make_preview(&clean));
+                        }
+                    } else if rec_type == "assistant" && is_noop_assistant_turn(&clean) {
+                        continue;
                     }
                     turns.push(ParsedTurn {
                         seq: next_seq,
@@ -678,16 +808,20 @@ pub fn parse_claude_file(
                     if text_buf.is_empty() {
                         return;
                     }
-                    let joined = sanitize_text(&text_buf.join("\n"));
+                    let joined = strip_system_reminders(&sanitize_text(&text_buf.join("\n")));
                     text_buf.clear();
                     if joined.trim().is_empty() {
                         return;
                     }
-                    if rec_type == "user"
-                        && preview.is_none()
-                        && is_preview_worthy_user_text(&joined)
-                    {
-                        *preview = Some(make_preview(&joined));
+                    if rec_type == "user" {
+                        if is_harness_plumbing_user_turn(&joined) {
+                            return;
+                        }
+                        if preview.is_none() && is_preview_worthy_user_text(&joined) {
+                            *preview = Some(make_preview(&joined));
+                        }
+                    } else if rec_type == "assistant" && is_noop_assistant_turn(&joined) {
+                        return;
                     }
                     turns.push(ParsedTurn {
                         seq: *next_seq,
@@ -739,6 +873,9 @@ pub fn parse_claude_file(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("unknown")
                                 .to_string();
+                            if let Some(id) = block.get("id").and_then(|v| v.as_str()) {
+                                tool_id_to_name.insert(id.to_string(), name.clone());
+                            }
                             let input_str = block
                                 .get("input")
                                 .map(|v| v.to_string())
@@ -761,13 +898,19 @@ pub fn parse_claude_file(
                                 .get("content")
                                 .map(extract_claude_tool_result_text)
                                 .unwrap_or_default();
-                            if !raw_res.trim().is_empty() {
-                                let (capped, truncated) = cap_content(raw_res, tool_result_cap);
+                            let cleaned_res = strip_system_reminders(&raw_res);
+                            if !cleaned_res.trim().is_empty() {
+                                let tool_name = block
+                                    .get("tool_use_id")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|id| tool_id_to_name.get(id))
+                                    .cloned();
+                                let (capped, truncated) = cap_content(cleaned_res, tool_result_cap);
                                 turns.push(ParsedTurn {
                                     seq: next_seq,
                                     timestamp: ts.clone(),
                                     role: "tool_result".to_string(),
-                                    tool_name: None,
+                                    tool_name,
                                     content: capped,
                                     truncated,
                                 });
@@ -870,6 +1013,7 @@ pub fn parse_codex_file(
     let mut updated_at: Option<String> = None;
     let mut preview: Option<String> = None;
     let mut turns: Vec<ParsedTurn> = Vec::new();
+    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
 
     let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     if seek_pos > 0 {
@@ -1074,7 +1218,12 @@ pub fn parse_codex_file(
                 }
                 let text = sanitize_text(&parts.join("\n"));
                 // Drop repetitive harness prompt injections (<permissions instructions>, <skills_instructions>, etc.)
-                if (role == "system" || role == "user") && is_codex_boilerplate(&text) {
+                if (role == "system" || role == "user")
+                    && (is_codex_boilerplate(&text) || is_harness_plumbing_user_turn(&text))
+                {
+                    continue;
+                }
+                if role == "assistant" && is_noop_assistant_turn(&text) {
                     continue;
                 }
                 if started_at.is_none() {
@@ -1100,6 +1249,9 @@ pub fn parse_codex_file(
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown")
                     .to_string();
+                if let Some(cid) = payload.get("call_id").and_then(|v| v.as_str()) {
+                    call_id_to_name.insert(cid.to_string(), name.clone());
+                }
                 let args_val = payload
                     .get("arguments")
                     .or_else(|| payload.get("input"))
@@ -1135,6 +1287,11 @@ pub fn parse_codex_file(
                 if out_str.trim().is_empty() {
                     continue;
                 }
+                let tool_name = payload
+                    .get("call_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|cid| call_id_to_name.get(cid))
+                    .cloned();
                 let (capped, truncated) = cap_content(out_str, tool_result_cap);
                 if started_at.is_none() {
                     started_at = Some(ts.clone());
@@ -1144,7 +1301,7 @@ pub fn parse_codex_file(
                     seq: next_seq,
                     timestamp: ts,
                     role: "tool_result".to_string(),
-                    tool_name: None,
+                    tool_name,
                     content: capped,
                     truncated,
                 });
@@ -1323,23 +1480,14 @@ pub fn parse_agy_file(
                     .get("content")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let clean = sanitize_text(txt);
-                if !clean.trim().is_empty() {
+                let clean = strip_agy_envelope(&sanitize_text(txt));
+                if !clean.trim().is_empty() && !is_harness_plumbing_user_turn(&clean) {
                     if started_at.is_none() {
                         started_at = Some(ts.clone());
                     }
                     updated_at = Some(ts.clone());
-                    if preview.is_none() {
-                        let stripped = clean
-                            .trim_start()
-                            .strip_prefix("<USER_REQUEST>")
-                            .map(str::trim_start)
-                            .unwrap_or(&clean);
-                        let stripped = stripped
-                            .split("</USER_REQUEST>")
-                            .next()
-                            .unwrap_or(stripped);
-                        preview = Some(make_preview(stripped));
+                    if preview.is_none() && is_preview_worthy_user_text(&clean) {
+                        preview = Some(make_preview(&clean));
                     }
                     turns.push(ParsedTurn {
                         seq: next_seq,
@@ -1373,7 +1521,7 @@ pub fn parse_agy_file(
                 }
                 if let Some(txt) = record.get("content").and_then(|v| v.as_str()) {
                     let clean = sanitize_text(txt);
-                    if !clean.trim().is_empty() {
+                    if !clean.trim().is_empty() && !is_noop_assistant_turn(&clean) {
                         if started_at.is_none() {
                             started_at = Some(ts.clone());
                         }
@@ -1670,8 +1818,8 @@ pub fn parse_omp_file(
                 match role {
                     "user" => {
                         let content = msg.get("content").map(extract_claude_tool_result_text).unwrap_or_default();
-                        let clean = sanitize_text(&content);
-                        if !clean.trim().is_empty() {
+                        let clean = strip_system_reminders(&sanitize_text(&content));
+                        if !clean.trim().is_empty() && !is_harness_plumbing_user_turn(&clean) {
                             if started_at.is_none() {
                                 started_at = Some(ts.clone());
                             }
@@ -1697,7 +1845,7 @@ pub fn parse_omp_file(
                         match content {
                             Value::String(s) => {
                                 let clean = sanitize_text(s);
-                                if !clean.trim().is_empty() {
+                                if !clean.trim().is_empty() && !is_noop_assistant_turn(&clean) {
                                     if started_at.is_none() {
                                         started_at = Some(ts.clone());
                                     }
@@ -1723,7 +1871,7 @@ pub fn parse_omp_file(
                                     }
                                     let joined = sanitize_text(&text_buf.join("\n"));
                                     text_buf.clear();
-                                    if joined.trim().is_empty() {
+                                    if joined.trim().is_empty() || is_noop_assistant_turn(&joined) {
                                         return;
                                     }
                                     turns.push(ParsedTurn {

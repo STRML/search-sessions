@@ -662,8 +662,16 @@ pub fn maybe_auto_sync(db_override: Option<&Path>, no_sync: bool) {
     });
     let _ = fs::remove_file(&lock_path);
 
-    if let Err(e) = res {
-        eprintln!("NOTE: auto-sync skipped ({e}); querying existing index.");
+    match res {
+        Err(e) => {
+            eprintln!("NOTE: auto-sync skipped ({e}); querying existing index.");
+        }
+        Ok(summary) if summary.files_discovered == 0 => {
+            eprintln!(
+                "NOTE: auto-sync discovered 0 session files (sandboxed?); index may be stale."
+            );
+        }
+        Ok(_) => {}
     }
 }
 
@@ -755,6 +763,8 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         "omp:probe" => "omp:probe",
                         "omp:bench" => "omp:bench",
                         "claude:ui_plumbing" => "claude:ui_plumbing",
+                        "claude:probe" => "claude:probe",
+                        "claude:cron" => "claude:cron",
                         "claude:security_scan" => "claude:security_scan",
                         "claude:review_seat" => "claude:review_seat",
                         "codex:guardian_review" => "codex:guardian_review",
@@ -869,18 +879,21 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         }
     }
 
-    // Record last_synced_at (Unix seconds) for auto-sync freshness checks
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_synced_at', ?1)",
-        params![now_secs.to_string()],
-    );
+    // Record last_synced_at (Unix seconds) only when session files were actually visible;
+    // a sandboxed run that discovers 0 files must not reset the 5m TTL and mask staleness.
+    if files_discovered > 0 {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_synced_at', ?1)",
+            params![now_secs.to_string()],
+        );
+    }
 
-    // Checkpoint WAL so DB size reflects persisted state cleanly
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    // Non-blocking WAL checkpoint so sync never stalls on concurrent readers
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     let db_size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
     let elapsed_ms = start.elapsed().as_millis();
 

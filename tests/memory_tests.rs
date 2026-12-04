@@ -24,9 +24,13 @@ fn write_fixture_corpus(root: &TempDir) -> PathBuf {
         concat!(
             "{\"type\":\"api-request-blob\",\"hash\":\"abc\",\"message\":\"noisewireblob\"}\n",
             "{\"type\":\"custom-title\",\"customTitle\":\"Fix SQLite WAL Lock\",\"sessionId\":\"sess-claude-1\"}\n",
-            "{\"type\":\"user\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"gitBranch\":\"main\",\"timestamp\":\"2026-11-20T10:00:00Z\",\"message\":{\"content\":\"Why is SQLite throwing database is locked?\" }}\n",
-            "{\"type\":\"assistant\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T10:00:05Z\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"Check busy_timeout and WAL mode.\"},{\"type\":\"text\",\"text\":\"Enable WAL mode and set busy_timeout=5000.\"},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"cmd\":\"sqlite3 app.db 'PRAGMA journal_mode=WAL;'\"}}]}}\n",
-            "{\"type\":\"user\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T10:00:07Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"SQLSTATE_NEEDLE_778899 wal enabled\"}]}}\n"
+            "{\"type\":\"user\",\"isMeta\":true,\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T09:59:58Z\",\"message\":{\"content\":\"claude_is_meta_never_index\"}}\n",
+            "{\"type\":\"user\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T09:59:59Z\",\"message\":{\"content\":\"Base directory for this skill: /Users/test/.claude/skills/recall\\nskill_boilerplate_never_index\"}}\n",
+            "{\"type\":\"user\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"gitBranch\":\"main\",\"timestamp\":\"2026-11-20T10:00:00Z\",\"message\":{\"content\":\"Why is SQLite throwing database is locked?\\n<system-reminder>inline_reminder_never_index</system-reminder>\" }}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T10:00:04Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"NO_REPLY\"}]}}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T10:00:05Z\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"Check busy_timeout and WAL mode.\"},{\"type\":\"text\",\"text\":\"Enable WAL mode and set busy_timeout=5000.\"},{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"Bash\",\"input\":{\"cmd\":\"sqlite3 app.db 'PRAGMA journal_mode=WAL;'\"}}]}}\n",
+            "{\"type\":\"user\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T10:00:07Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_01\",\"content\":\"SQLSTATE_NEEDLE_778899\\n\\twal enabled\\n<system-reminder>tool_reminder_never_index</system-reminder>\"}]}}\n",
+            "{\"type\":\"user\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T10:00:08Z\",\"message\":{\"content\":\"<task-notification>task_notif_never_index</task-notification>\"}}\n"
         ),
     )
     .unwrap();
@@ -53,8 +57,8 @@ fn write_fixture_corpus(root: &TempDir) -> PathBuf {
             "{\"timestamp\":\"2026-11-21T12:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>\\ncwd: /Users/test/codexapp\"}]}}\n",
             "{\"timestamp\":\"2026-11-21T12:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<recommended_plugins>\\nplugin_boilerplate_never_index\"}]}}\n",
             "{\"timestamp\":\"2026-11-21T12:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Optimize Metal KV cache quantization\"}]}}\n",
-            "{\"timestamp\":\"2026-11-21T12:00:04Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"shell\",\"input\":\"cargo bench\"}}\n",
-            "{\"timestamp\":\"2026-11-21T12:00:05Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"output\":\"Benchmark result: codex_tool_needle_42 throughput 480 tok/s\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:00:04Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"call_42\",\"name\":\"shell\",\"input\":\"cargo bench\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:00:05Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"call_42\",\"output\":\"Benchmark result: codex_tool_needle_42 throughput 480 tok/s\"}}\n",
             "{\"timestamp\":\"2026-11-21T12:00:06Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Switched to fused Q4 kernel.\"}]}}\n"
         ),
     )
@@ -68,7 +72,7 @@ fn write_fixture_corpus(root: &TempDir) -> PathBuf {
     fs::write(
         &agy_file,
         concat!(
-            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T15:00:00Z\",\"content\":\"Compare Bitter Lesson SQL memory vs Mem0\"}\n",
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T15:00:00Z\",\"content\":\"<USER_REQUEST>\\nCompare Bitter Lesson SQL memory vs Mem0\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nThe current local time is: 2026-11-22 agy_meta_never_index\\n</ADDITIONAL_METADATA>\"}\n",
             "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-22T15:00:05Z\",\"thinking\":\"Inspect FTS5 bm25 weights\",\"content\":\"SQLite FTS5 beats Mem0 on LongMemEval.\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"sqlite3 --version\"}}]}\n",
             "{\"step_index\":2,\"type\":\"GENERIC\",\"created_at\":\"2026-11-22T15:00:06Z\",\"content\":\"3.46.1 agy_tool_output_needle_88\"}\n"
         ),
@@ -116,6 +120,7 @@ fn write_fixture_corpus(root: &TempDir) -> PathBuf {
             "{\"type\":\"session\",\"version\":3,\"id\":\"omp-uuid-4\",\"timestamp\":\"2026-11-23T10:00:00Z\",\"cwd\":\"/Users/test/ompapp\",\"title\":\"Initial Title\"}\n",
             "{\"type\":\"title_change\",\"timestamp\":\"2026-11-23T10:00:02Z\",\"title\":\"OMP Security Audit\"}\n",
             "{\"type\":\"message\",\"timestamp\":\"2026-11-23T10:00:03Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Audit omp_unique_audit_token\"}]}}\n",
+            "{\"type\":\"message\",\"timestamp\":\"2026-11-23T10:00:04Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\".\"}]}}\n",
             "{\"type\":\"message\",\"timestamp\":\"2026-11-23T10:00:05Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Check routes\"},{\"type\":\"toolCall\",\"name\":\"bash\",\"arguments\":{\"command\":\"git status\"}},{\"type\":\"text\",\"text\":\"No auth bypass found.\"}]}}\n",
             "{\"type\":\"message\",\"timestamp\":\"2026-11-23T10:00:06Z\",\"message\":{\"role\":\"toolResult\",\"toolName\":\"bash\",\"content\":[{\"type\":\"text\",\"text\":\"omp_tool_result_needle_55\"}]}}\n"
         ),
@@ -198,16 +203,31 @@ fn test_all_three_fts_modes_and_cli_surface() {
         conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')", [])
             .unwrap_or_else(|e| panic!("FTS5 integrity check failed for {mode}: {e}"));
 
-        // Boilerplate, guardian_review, advisor_mirror, and security_scan were skipped
+        // Boilerplate, skill injections, inline reminders, agy metadata, guardian_review,
+        // advisor_mirror, and security_scan were skipped
         for skip_tok in [
             "boilerplate_never_index_me",
             "plugin_boilerplate_never_index",
             "guardian_secret_never_indexed",
             "advisor_mirror_never_index",
             "sec_scan_never_index",
+            "claude_is_meta_never_index",
+            "skill_boilerplate_never_index",
+            "inline_reminder_never_index",
+            "tool_reminder_never_index",
+            "task_notif_never_index",
+            "agy_meta_never_index",
         ] {
             let boiler = Command::new(bin())
-                .args(["fts", "--db", db.to_str().unwrap(), "--json", skip_tok])
+                .args([
+                    "fts",
+                    "--db",
+                    db.to_str().unwrap(),
+                    "--include-subagents",
+                    "--all",
+                    "--json",
+                    skip_tok,
+                ])
                 .output()
                 .unwrap();
             assert!(boiler.status.success());
@@ -218,6 +238,37 @@ fn test_all_three_fts_modes_and_cli_surface() {
                 "expected {skip_tok} to be skipped"
             );
         }
+
+        // Subagents hidden by default in FTS, shown with --include-subagents
+        let sub_default = Command::new(bin())
+            .args([
+                "fts",
+                "--db",
+                db.to_str().unwrap(),
+                "--json",
+                "subagent_unique_token_99",
+            ])
+            .output()
+            .unwrap();
+        assert!(sub_default.status.success());
+        let sub_default_json: Value = serde_json::from_slice(&sub_default.stdout).unwrap();
+        assert_eq!(sub_default_json["hits"].as_array().unwrap().len(), 0);
+
+        let sub_inc = Command::new(bin())
+            .args([
+                "fts",
+                "--db",
+                db.to_str().unwrap(),
+                "--include-subagents",
+                "--json",
+                "subagent_unique_token_99",
+            ])
+            .output()
+            .unwrap();
+        assert!(sub_inc.status.success());
+        let sub_inc_json: Value = serde_json::from_slice(&sub_inc.stdout).unwrap();
+        assert_eq!(sub_inc_json["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(sub_inc_json["hits"][0]["is_subagent"], true);
 
         // Hyphenated identifier FTS query (e.g. "whoami-guard" / "codex-uuid-2") must auto-quote and not error
         let hyph = Command::new(bin())
@@ -272,7 +323,8 @@ fn test_all_three_fts_modes_and_cli_surface() {
         assert_eq!(hits[0]["session_id"], "agy:agy-conv-3");
         assert_eq!(hits[0]["title"], "Memory Benchmark Study");
 
-        // Tool result needle search: hits in flat + weighted, excluded in prose
+        // Tool result needle search: hits in flat + weighted, excluded in prose;
+        // also verifies tool_use_id -> tool_name propagation and collapsed snippet whitespace
         let needle_out = Command::new(bin())
             .args([
                 "fts",
@@ -292,7 +344,29 @@ fn test_all_three_fts_modes_and_cli_surface() {
             assert_eq!(needle_hits.len(), 1);
             assert_eq!(needle_hits[0]["session_id"], "claude:sess-claude-1");
             assert_eq!(needle_hits[0]["role"], "tool_result");
+            assert_eq!(needle_hits[0]["tool_name"], "Bash");
+            assert!(needle_hits[0].get("resume_cmd").is_none());
+            let snip = needle_hits[0]["snippet"].as_str().unwrap();
+            assert!(!snip.contains('\n') && !snip.contains('\t'));
         }
+
+        // Fast stats + --detailed stats both work
+        let stats_fast = Command::new(bin())
+            .args(["stats", "--db", db.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(stats_fast.status.success());
+        let stats_json: Value = serde_json::from_slice(&stats_fast.stdout).unwrap();
+        assert_eq!(stats_json["total_sessions"], 5);
+        assert!(stats_json["by_role"][0].get("content_bytes").is_none());
+
+        let stats_det = Command::new(bin())
+            .args(["stats", "--db", db.to_str().unwrap(), "--detailed", "--json"])
+            .output()
+            .unwrap();
+        assert!(stats_det.status.success());
+        let stats_det_json: Value = serde_json::from_slice(&stats_det.stdout).unwrap();
+        assert!(stats_det_json["by_role"][0].get("content_bytes").is_some());
 
         // List hides subagent by default (and guardian was skipped), shows subagent with --include-subagents
         let list_default = Command::new(bin())
@@ -521,4 +595,126 @@ fn test_incremental_append_and_truncate_resync() {
         .unwrap();
     let nhj: Value = serde_json::from_slice(&new_hit.stdout).unwrap();
     assert_eq!(nhj["hits"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn test_prune_removes_legacy_plumbing_and_preserves_fts_integrity() {
+    let tmp = TempDir::new().unwrap();
+    let file_list = write_fixture_corpus(&tmp);
+    let db = tmp.path().join("prune.sqlite");
+
+    let out = Command::new(bin())
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--file-list",
+            file_list.to_str().unwrap(),
+            "--fts-mode",
+            "weighted",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // Simulate legacy pre-fix rows already present in an older DB
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO turns (session_id, seq, timestamp, role, tool_name, content, truncated)
+             VALUES ('claude:sess-claude-1', 99, '2026-11-20T10:10:00Z', 'user', NULL,
+                     'Base directory for this skill: /fake legacy_skill_prune_target', 0)",
+            [],
+        )
+        .unwrap();
+        let rowid1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO turns_fts(rowid, prose, tool, thinking) VALUES (?1, ?2, '', '')",
+            rusqlite::params![
+                rowid1,
+                "Base directory for this skill: /fake legacy_skill_prune_target"
+            ],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO turns (session_id, seq, timestamp, role, tool_name, content, truncated)
+             VALUES ('claude:sess-claude-1', 100, '2026-11-20T10:10:01Z', 'assistant', NULL, '.', 0)",
+            [],
+        )
+        .unwrap();
+        let rowid2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO turns_fts(rowid, prose, tool, thinking) VALUES (?1, '.', '', '')",
+            rusqlite::params![rowid2],
+        )
+        .unwrap();
+    }
+
+    // Dry run reports 1 user plumbing + 1 assistant noop without deleting
+    let dry = Command::new(bin())
+        .args(["prune", "--db", db.to_str().unwrap(), "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["user_plumbing_turns_pruned"], 1);
+    assert_eq!(dry_json["assistant_noop_turns_pruned"], 1);
+
+    // Real prune deletes them cleanly and passes FTS5 integrity-check
+    let real = Command::new(bin())
+        .args(["prune", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        real.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    let real_json: Value = serde_json::from_slice(&real.stdout).unwrap();
+    assert_eq!(real_json["user_plumbing_turns_pruned"], 1);
+    assert_eq!(real_json["assistant_noop_turns_pruned"], 1);
+
+    let after = Command::new(bin())
+        .args([
+            "fts",
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "legacy_skill_prune_target",
+        ])
+        .output()
+        .unwrap();
+    let aj: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(aj["hits"].as_array().unwrap().len(), 0);
+
+    // Syncing with an empty file-list (simulating a sandbox hiding session dirs) must NOT advance last_synced_at
+    let empty_list = tmp.path().join("empty.tsv");
+    fs::write(&empty_list, "").unwrap();
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_synced_at', '1000')",
+            [],
+        )
+        .unwrap();
+    }
+    let zero_sync = Command::new(bin())
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--file-list",
+            empty_list.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(zero_sync.status.success());
+    let last_synced: String = Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT value FROM meta WHERE key = 'last_synced_at'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(last_synced, "1000");
 }
