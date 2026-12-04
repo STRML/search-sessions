@@ -219,6 +219,10 @@ pub struct FtsArgs {
     #[arg(long, default_value_t = 25)]
     pub limit: usize,
 
+    /// Maximum hits returned per session (0 = unlimited; ignored when --session is passed)
+    #[arg(long, default_value_t = 2)]
+    pub per_session: usize,
+
     /// Maximum tokens per FTS5 snippet
     #[arg(long, default_value_t = 32)]
     pub snippet_tokens: usize,

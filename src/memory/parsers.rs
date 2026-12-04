@@ -43,6 +43,7 @@ pub struct SessionPatch {
     pub file_size: u64,
     pub mtime_ns: i64,
     pub full_replace: bool,
+    pub skip_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +270,121 @@ pub fn normalize_timestamp(raw: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+fn is_temp_project_path(p: &str) -> bool {
+    p.starts_with("/tmp")
+        || p.starts_with("/private/tmp")
+        || p.starts_with("/var/folders")
+        || p.starts_with("/private/var/folders")
+        || p.starts_with("-tmp")
+        || p.starts_with("-private-tmp")
+        || p.starts_with("-var-folders")
+        || p.starts_with("-private-var-folders")
+}
+
+/// Classify zero-signal / automated plumbing, advisor-mirror, probe, and review sessions
+/// that should be watermarked as skipped rather than polluting cross-session recall.
+pub fn classify_skip_reason(
+    harness: Harness,
+    project_path: Option<&str>,
+    preview: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(proj) = project_path
+        && is_temp_project_path(proj)
+    {
+        return Some("temp_project_dir");
+    }
+    let raw_prev = preview?.trim();
+    if raw_prev.is_empty() {
+        return None;
+    }
+    let prev = raw_prev
+        .strip_prefix("<USER_REQUEST>")
+        .map(str::trim_start)
+        .unwrap_or(raw_prev);
+
+    match harness {
+        Harness::Omp => {
+            if prev.starts_with("### Session update") {
+                return Some("omp:advisor_mirror");
+            }
+            if prev.starts_with("<file name=\"/var/folders/") || prev.contains("/T/omp-review") {
+                return Some("omp:omp_review");
+            }
+            let lower = prev.to_ascii_lowercase();
+            if lower.starts_with("reply with exactly: ok")
+                || lower.starts_with("reply with the single word ok")
+                || lower == "reply with ok"
+                || lower.starts_with("reply with ok.")
+            {
+                return Some("omp:probe");
+            }
+            if prev.contains("voxel pagoda") || prev.contains("RFC 6902 (JSON Patch)") {
+                return Some("omp:bench");
+            }
+        }
+        Harness::Claude => {
+            if prev.starts_with("[SUGGESTION MODE:")
+                || prev.starts_with("Your task is to create a detailed summary of the conversation")
+                || prev.starts_with("Generate a 3-5 word title")
+            {
+                return Some("claude:ui_plumbing");
+            }
+            if prev.starts_with("Review this change for security vulnerabilities")
+                || prev.starts_with("You previously flagged these candidate vulnerabilities:")
+            {
+                return Some("claude:security_scan");
+            }
+            if prev.starts_with("## Code-review verifier")
+                || prev.starts_with("## Adversarial Claim Verifier")
+                || prev.contains("You are The Skeptic")
+                || prev.starts_with("You are a senior engineer reviewing")
+                || prev.starts_with("READ-ONLY: Do not write, edit, or create any file")
+            {
+                return Some("claude:review_seat");
+            }
+        }
+        Harness::Codex => {
+            if prev.starts_with("The following is the Codex agent history whose request action") {
+                return Some("codex:guardian_review");
+            }
+            if prev.starts_with("You are The ")
+                || prev.starts_with("Adversarial review")
+                || prev.starts_with("You are a strict senior")
+                || prev.starts_with("Review the current code changes")
+                || prev.starts_with("READ-ONLY: Do not write")
+                || prev.starts_with("You are a scoped re-reviewer")
+                || prev.starts_with("You are judging bug reports")
+                || prev.starts_with("<user_action> <context>User initiated a review")
+                || prev.contains("[cabinet: reviewer]")
+                || prev.contains("contains seeded bugs")
+            {
+                return Some("codex:review_seat");
+            }
+        }
+        Harness::Agy => {
+            if prev.starts_with("Return ONLY a 2-4 word lowercase tab title")
+                || prev.starts_with("Current tab title: \"")
+            {
+                return Some("agy:tab_title");
+            }
+            if prev.starts_with("Harness test")
+                || prev.starts_with("Run a shell command `echo hello > probe.txt`")
+                || prev.starts_with("Create a file named probe.txt")
+            {
+                return Some("agy:probe");
+            }
+            if prev.starts_with("You are The Architect")
+                || prev.starts_with("You are a senior engineer reviewing")
+                || prev.starts_with("You are the gating reviewer")
+                || prev.starts_with("READ-ONLY: Do not write, edit, or create any file")
+            {
+                return Some("agy:review_seat");
+            }
+        }
+    }
+    None
 }
 
 fn is_preview_worthy_user_text(text: &str) -> bool {
@@ -700,6 +816,7 @@ pub fn parse_claude_file(
         file_size,
         mtime_ns,
         full_replace,
+        skip_reason: None,
     })
 }
 
@@ -844,6 +961,7 @@ pub fn parse_codex_file(
                         file_size,
                         mtime_ns,
                         full_replace: true,
+                        skip_reason: Some("codex:guardian_review"),
                     });
                 }
                 if p.get("source").and_then(|s| s.get("subagent")).is_some()
@@ -1101,6 +1219,7 @@ pub fn parse_codex_file(
         file_size,
         mtime_ns,
         full_replace,
+        skip_reason: None,
     })
 }
 
@@ -1211,7 +1330,16 @@ pub fn parse_agy_file(
                     }
                     updated_at = Some(ts.clone());
                     if preview.is_none() {
-                        preview = Some(make_preview(&clean));
+                        let stripped = clean
+                            .trim_start()
+                            .strip_prefix("<USER_REQUEST>")
+                            .map(str::trim_start)
+                            .unwrap_or(&clean);
+                        let stripped = stripped
+                            .split("</USER_REQUEST>")
+                            .next()
+                            .unwrap_or(stripped);
+                        preview = Some(make_preview(stripped));
                     }
                     turns.push(ParsedTurn {
                         seq: next_seq,
@@ -1391,6 +1519,7 @@ pub fn parse_agy_file(
         file_size,
         mtime_ns,
         full_replace,
+        skip_reason: None,
     })
 }
 
@@ -1744,5 +1873,6 @@ pub fn parse_omp_file(
         file_size,
         mtime_ns,
         full_replace,
+        skip_reason: None,
     })
 }

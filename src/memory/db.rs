@@ -115,10 +115,22 @@ fn init_schema(conn: &Connection, fts_mode: FtsMode, tool_result_cap: usize) -> 
             file_size INTEGER NOT NULL,
             mtime_ns INTEGER NOT NULL,
             byte_offset INTEGER NOT NULL,
-            last_seq INTEGER NOT NULL
+            last_seq INTEGER NOT NULL,
+            skipped INTEGER NOT NULL DEFAULT 0,
+            skip_reason TEXT NOT NULL DEFAULT ''
         );",
     )
     .map_err(|e| format!("Failed to initialize base tables: {e}"))?;
+
+    // Ensure newer watermark columns exist on pre-existing DBs
+    let _ = conn.execute(
+        "ALTER TABLE sync_watermarks ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE sync_watermarks ADD COLUMN skip_reason TEXT NOT NULL DEFAULT ''",
+        [],
+    );
 
     // Check existing fts_mode metadata if DB already initialized
     let existing_mode: Option<String> = conn
@@ -420,6 +432,95 @@ struct FtsResponse {
     more: bool,
 }
 
+/// Auto-quote bare hyphenated identifiers (e.g. `whoami-guard` -> `"whoami-guard"`,
+/// `prose:mlx-serve` -> `prose:"mlx-serve"`) so SQLite FTS5 does not interpret `-term`
+/// inside a kebab-case identifier as a column-negation or NOT operator.
+/// Preserves existing double-quoted phrases, boolean keywords, and leading `-exclude` negations.
+pub fn normalize_fts_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Preserve whitespace verbatim
+        if bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        // Preserve already-quoted phrases verbatim
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&raw[start..i]);
+            continue;
+        }
+
+        // Scan one non-whitespace token (stopping before quotes or parens)
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'"'
+            && bytes[i] != b'('
+            && bytes[i] != b')'
+        {
+            i += 1;
+        }
+        if start == i {
+            // Single paren
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+
+        let tok = &raw[start..i];
+        if let Some((col, rest)) = tok.split_once(':') {
+            if !col.is_empty()
+                && col.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && rest.contains('-')
+                && !rest.starts_with('-')
+                && !rest.ends_with('-')
+            {
+                let (core, star) = rest
+                    .strip_suffix('*')
+                    .map(|c| (c, "*"))
+                    .unwrap_or((rest, ""));
+                out.push_str(col);
+                out.push_str(":\"");
+                out.push_str(core);
+                out.push('"');
+                out.push_str(star);
+                continue;
+            }
+        } else if tok.contains('-') && !tok.starts_with('-') && !tok.ends_with('-') {
+            let (core, star) = tok
+                .strip_suffix('*')
+                .map(|c| (c, "*"))
+                .unwrap_or((tok, ""));
+            out.push('"');
+            out.push_str(core);
+            out.push('"');
+            out.push_str(star);
+            continue;
+        }
+
+        out.push_str(tok);
+    }
+
+    out
+}
+
 fn parse_weights(raw: Option<&str>) -> Result<(f64, f64, f64), String> {
     let Some(s) = raw else {
         return Ok((10.0, 2.0, 1.0));
@@ -451,10 +552,11 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
         args.date.as_deref(),
     )?;
 
-    let query_str = args.query.join(" ");
-    if query_str.trim().is_empty() {
+    let raw_query = args.query.join(" ");
+    if raw_query.trim().is_empty() {
         return Err("Empty FTS query".to_string());
     }
+    let query_str = normalize_fts_query(&raw_query);
 
     let mut where_clauses = vec!["turns_fts MATCH ?".to_string()];
     let mut params: Vec<rusqlite::types::Value> =
@@ -510,7 +612,16 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
         ),
     };
 
-    let fetch_limit = (args.limit + 1) as i64;
+    let per_session_cap = if !args.session.is_empty() {
+        0
+    } else {
+        args.per_session
+    };
+    let fetch_limit = if per_session_cap > 0 {
+        ((args.limit * 6).max(args.limit + 1)).min(500) as i64
+    } else {
+        (args.limit + 1) as i64
+    };
     params.push(rusqlite::types::Value::Integer(fetch_limit));
 
     let sql = format!(
@@ -559,12 +670,24 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
         .map_err(|e| format!("FTS5 execution error: {e}"))?;
 
     let mut hits = Vec::new();
+    let mut per_sess_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut more = false;
     for row in rows {
-        hits.push(row.map_err(|e| format!("FTS row error: {e}"))?);
+        let hit = row.map_err(|e| format!("FTS row error: {e}"))?;
+        if per_session_cap > 0 {
+            let cnt = per_sess_counts.entry(hit.session_id.clone()).or_insert(0);
+            if *cnt >= per_session_cap {
+                continue;
+            }
+            *cnt += 1;
+        }
+        if hits.len() >= args.limit {
+            more = true;
+            break;
+        }
+        hits.push(hit);
     }
-
-    let more = hits.len() > args.limit;
-    hits.truncate(args.limit);
 
     if args.json {
         let resp = FtsResponse {

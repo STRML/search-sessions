@@ -122,17 +122,38 @@ fn write_fixture_corpus(root: &TempDir) -> PathBuf {
     )
     .unwrap();
 
+    // 4b. OMP advisor-mirror (must be skipped AND stay skipped on incremental append!)
+    let omp_mirror_file = omp_dir.join("2026-11-23T10-05-00-000Z_omp-advisor-mirror.jsonl");
+    fs::write(
+        &omp_mirror_file,
+        concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"omp-advisor-mirror\",\"timestamp\":\"2026-11-23T10:05:00Z\",\"cwd\":\"/Users/test/ompapp\"}\n",
+            "{\"type\":\"message\",\"timestamp\":\"2026-11-23T10:05:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"### Session update\\n\\n**agent**: advisor_mirror_never_index\"}]}}\n"
+        ),
+    )
+    .unwrap();
+
+    // 4c. Claude security scan (Tier 2 review trash, must be skipped!)
+    let claude_sec_file = claude_proj.join("sess-claude-sec-scan.jsonl");
+    fs::write(
+        &claude_sec_file,
+        "{\"type\":\"user\",\"sessionId\":\"sess-claude-sec-scan\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T11:00:00Z\",\"message\":{\"content\":\"Review this change for security vulnerabilities. Changed files: sec_scan_never_index\"}}\n",
+    )
+    .unwrap();
+
     let list_path = base.join("files.tsv");
     fs::write(
         &list_path,
         format!(
-            "claude\t.claude\t{}\nclaude\t.claude\t{}\ncodex\t.codex\t{}\ncodex\t.codex\t{}\nagy\tantigravity-cli\t{}\nomp\t.omp\t{}\n",
+            "claude\t.claude\t{}\nclaude\t.claude\t{}\nclaude\t.claude\t{}\ncodex\t.codex\t{}\ncodex\t.codex\t{}\nagy\tantigravity-cli\t{}\nomp\t.omp\t{}\nomp\t.omp\t{}\n",
             claude_root_file.display(),
             claude_sub_file.display(),
+            claude_sec_file.display(),
             codex_file.display(),
             codex_guardian_file.display(),
             agy_file.display(),
             omp_file.display(),
+            omp_mirror_file.display(),
         ),
     )
     .unwrap();
@@ -168,7 +189,8 @@ fn test_all_three_fts_modes_and_cli_surface() {
             String::from_utf8_lossy(&out.stderr)
         );
         let sync_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(sync_json["files_synced"], 6);
+        assert_eq!(sync_json["files_synced"], 5);
+        assert_eq!(sync_json["files_skipped_noise"], 3);
         assert_eq!(sync_json["files_errored"], 0);
 
         // Verify FTS5 integrity check passes
@@ -176,11 +198,13 @@ fn test_all_three_fts_modes_and_cli_surface() {
         conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')", [])
             .unwrap_or_else(|e| panic!("FTS5 integrity check failed for {mode}: {e}"));
 
-        // Boilerplate and guardian_review were skipped
+        // Boilerplate, guardian_review, advisor_mirror, and security_scan were skipped
         for skip_tok in [
             "boilerplate_never_index_me",
             "plugin_boilerplate_never_index",
             "guardian_secret_never_indexed",
+            "advisor_mirror_never_index",
+            "sec_scan_never_index",
         ] {
             let boiler = Command::new(bin())
                 .args(["fts", "--db", db.to_str().unwrap(), "--json", skip_tok])
@@ -194,6 +218,23 @@ fn test_all_three_fts_modes_and_cli_surface() {
                 "expected {skip_tok} to be skipped"
             );
         }
+
+        // Hyphenated identifier FTS query (e.g. "whoami-guard" / "codex-uuid-2") must auto-quote and not error
+        let hyph = Command::new(bin())
+            .args([
+                "fts",
+                "--db",
+                db.to_str().unwrap(),
+                "--json",
+                "whoami-guard",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            hyph.status.success(),
+            "hyphenated FTS query failed: {}",
+            String::from_utf8_lossy(&hyph.stderr)
+        );
 
         // OMP session indexed with updated title
         let omp_hit = Command::new(bin())
@@ -352,8 +393,21 @@ fn test_incremental_append_and_truncate_resync() {
         .unwrap();
     assert!(out2.status.success());
     let j2: Value = serde_json::from_slice(&out2.stdout).unwrap();
-    assert_eq!(j2["files_skipped_unchanged"], 6);
+    assert_eq!(j2["files_skipped_unchanged"], 8);
     assert_eq!(j2["files_synced"], 0);
+
+    // Append to skipped OMP advisor mirror: must stay skipped!
+    let omp_mirror = tmp
+        .path()
+        .join(".omp/agent/sessions/-test-ompapp/2026-11-23T10-05-00-000Z_omp-advisor-mirror.jsonl");
+    {
+        let mut f = OpenOptions::new().append(true).open(&omp_mirror).unwrap();
+        writeln!(
+            f,
+            "{{\"type\":\"message\",\"timestamp\":\"2026-11-23T10:06:00Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"late_tail_on_skipped_mirror_xyz\"}}]}}}}"
+        )
+        .unwrap();
+    }
 
     // Append one new turn to agy transcript
     let agy_file = tmp
@@ -384,7 +438,23 @@ fn test_incremental_append_and_truncate_resync() {
     assert!(out3.status.success());
     let j3: Value = serde_json::from_slice(&out3.stdout).unwrap();
     assert_eq!(j3["files_synced"], 1);
+    assert_eq!(j3["files_skipped_noise"], 1);
     assert_eq!(j3["turns_added"], 1);
+
+    // Confirm appended tail on skipped advisor mirror was NOT indexed
+    let leaked = Command::new(bin())
+        .args([
+            "fts",
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "late_tail_on_skipped_mirror_xyz",
+        ])
+        .output()
+        .unwrap();
+    assert!(leaked.status.success());
+    let lj: Value = serde_json::from_slice(&leaked.stdout).unwrap();
+    assert_eq!(lj["hits"].as_array().unwrap().len(), 0);
 
     // Verify new turn is searchable via weighted prose: column filter
     let hit = Command::new(bin())

@@ -11,8 +11,9 @@ use crate::claude_config_dirs;
 
 use super::db::{delete_session_turns, open_write};
 use super::parsers::{
-    AgySummary, ClaudeIndexMeta, SessionPatch, load_agy_summaries, load_claude_index_meta,
-    mtime_to_ns, parse_agy_file, parse_claude_file, parse_codex_file, parse_omp_file,
+    AgySummary, ClaudeIndexMeta, SessionPatch, classify_skip_reason, load_agy_summaries,
+    load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file, parse_codex_file,
+    parse_omp_file,
 };
 use super::{FtsMode, Harness, SyncArgs, default_db_path};
 
@@ -28,10 +29,13 @@ struct DiscoveredFile {
 
 #[derive(Debug, Clone)]
 struct Watermark {
+    session_id: String,
     file_size: u64,
     mtime_ns: i64,
     byte_offset: u64,
     last_seq: i64,
+    skipped: bool,
+    skip_reason: String,
 }
 
 #[derive(Serialize)]
@@ -41,6 +45,7 @@ struct SyncSummary {
     tool_result_cap: usize,
     files_discovered: usize,
     files_skipped_unchanged: usize,
+    files_skipped_noise: usize,
     files_synced: usize,
     files_errored: usize,
     turns_added: usize,
@@ -323,7 +328,7 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
     let mut map = HashMap::new();
     let mut stmt = conn
         .prepare(
-            "SELECT source_path, file_size, mtime_ns, byte_offset, last_seq
+            "SELECT source_path, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason
              FROM sync_watermarks",
         )
         .map_err(|e| format!("Failed to read sync_watermarks: {e}"))?;
@@ -332,10 +337,13 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
             Ok((
                 r.get::<_, String>(0)?,
                 Watermark {
-                    file_size: r.get::<_, i64>(1)? as u64,
-                    mtime_ns: r.get(2)?,
-                    byte_offset: r.get::<_, i64>(3)? as u64,
-                    last_seq: r.get(4)?,
+                    session_id: r.get(1)?,
+                    file_size: r.get::<_, i64>(2)? as u64,
+                    mtime_ns: r.get(3)?,
+                    byte_offset: r.get::<_, i64>(4)? as u64,
+                    last_seq: r.get(5)?,
+                    skipped: r.get::<_, i64>(6).unwrap_or(0) != 0,
+                    skip_reason: r.get::<_, String>(7).unwrap_or_default(),
                 },
             ))
         })
@@ -427,14 +435,16 @@ fn commit_chunk(
         let mut upsert_wm = tx
             .prepare_cached(
                 "INSERT INTO sync_watermarks (
-                    source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(source_path) DO UPDATE SET
                     session_id = excluded.session_id,
                     file_size = excluded.file_size,
                     mtime_ns = excluded.mtime_ns,
                     byte_offset = excluded.byte_offset,
-                    last_seq = excluded.last_seq",
+                    last_seq = excluded.last_seq,
+                    skipped = excluded.skipped,
+                    skip_reason = excluded.skip_reason",
             )
             .map_err(|e| e.to_string())?;
 
@@ -517,6 +527,8 @@ fn commit_chunk(
                     .map_err(|e| format!("upsert session {}: {e}", p.session_id))?;
             }
 
+            let skipped_flag: i64 = if p.skip_reason.is_some() { 1 } else { 0 };
+            let skip_reason_str = p.skip_reason.unwrap_or("");
             upsert_wm
                 .execute(params![
                     p.source_path,
@@ -526,6 +538,8 @@ fn commit_chunk(
                     p.mtime_ns,
                     p.new_byte_offset as i64,
                     p.last_seq,
+                    skipped_flag,
+                    skip_reason_str,
                 ])
                 .map_err(|e| format!("upsert watermark {}: {e}", p.source_path))?;
         }
@@ -601,6 +615,7 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
     };
 
     let mut files_synced = 0usize;
+    let mut files_skipped_noise = 0usize;
     let mut files_errored = 0usize;
     let mut turns_added = 0usize;
 
@@ -609,10 +624,58 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
         let parsed: Vec<Result<SessionPatch, String>> = chunk
             .par_iter()
             .map(|(item, wm)| {
+                // If this file was already classified as noise/trash and only grew (e.g. live advisor mirror),
+                // keep it skipped without parsing appended turns.
+                if let Some(w) = wm
+                    && w.skipped
+                    && let Ok(meta) = fs::metadata(&item.path)
+                    && meta.len() >= w.file_size
+                {
+                    let reason: &'static str = match w.skip_reason.as_str() {
+                        "temp_project_dir" => "temp_project_dir",
+                        "omp:advisor_mirror" => "omp:advisor_mirror",
+                        "omp:omp_review" => "omp:omp_review",
+                        "omp:probe" => "omp:probe",
+                        "omp:bench" => "omp:bench",
+                        "claude:ui_plumbing" => "claude:ui_plumbing",
+                        "claude:security_scan" => "claude:security_scan",
+                        "claude:review_seat" => "claude:review_seat",
+                        "codex:guardian_review" => "codex:guardian_review",
+                        "codex:review_seat" => "codex:review_seat",
+                        "agy:tab_title" => "agy:tab_title",
+                        "agy:probe" => "agy:probe",
+                        "agy:review_seat" => "agy:review_seat",
+                        _ => "skipped",
+                    };
+                    let mtime_ns = mtime_to_ns(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+                    return Ok(SessionPatch {
+                        session_id: w.session_id.clone(),
+                        harness: item.harness,
+                        profile: item.profile.clone(),
+                        project_path: None,
+                        git_branch: None,
+                        title: None,
+                        started_at: None,
+                        updated_at: None,
+                        is_subagent: false,
+                        parent_session_id: None,
+                        preview: None,
+                        source_path: item.path.to_string_lossy().into_owned(),
+                        resume_cmd: None,
+                        turns: Vec::new(),
+                        new_byte_offset: meta.len(),
+                        last_seq: -1,
+                        file_size: meta.len(),
+                        mtime_ns,
+                        full_replace: false,
+                        skip_reason: Some(reason),
+                    });
+                }
+
                 let (offset, next_seq) = wm
                     .map(|w| (w.byte_offset, w.last_seq + 1))
                     .unwrap_or((0, 0));
-                match item.harness {
+                let mut patch = match item.harness {
                     Harness::Claude => parse_claude_file(
                         &item.path,
                         &item.profile,
@@ -644,7 +707,21 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
                         next_seq,
                         args.tool_result_cap,
                     ),
+                }?;
+
+                if patch.full_replace && patch.skip_reason.is_none() {
+                    if let Some(reason) = classify_skip_reason(
+                        patch.harness,
+                        patch.project_path.as_deref(),
+                        patch.preview.as_deref(),
+                    ) {
+                        patch.turns.clear();
+                        patch.new_byte_offset = patch.file_size;
+                        patch.last_seq = -1;
+                        patch.skip_reason = Some(reason);
+                    }
                 }
+                Ok(patch)
             })
             .collect();
 
@@ -655,6 +732,11 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
                 Ok(p) => {
                     if chunk[idx].1.is_some() {
                         had_wm.insert(p.source_path.clone());
+                    }
+                    if p.skip_reason.is_some() {
+                        files_skipped_noise += 1;
+                    } else {
+                        files_synced += 1;
                     }
                     ok_patches.push(p);
                 }
@@ -667,7 +749,6 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
 
         if !ok_patches.is_empty() {
             turns_added += commit_chunk(&mut conn, &ok_patches, &had_wm, args.fts_mode)?;
-            files_synced += ok_patches.len();
         }
     }
 
@@ -682,6 +763,7 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
         tool_result_cap: args.tool_result_cap,
         files_discovered,
         files_skipped_unchanged,
+        files_skipped_noise,
         files_synced,
         files_errored,
         turns_added,
@@ -696,9 +778,10 @@ pub fn run_sync(args: SyncArgs) -> Result<(), String> {
         );
     } else {
         println!(
-            "Synced {} files ({} unchanged, {} errors, +{} turns) in {:.2}s -> {} ({:.1} MB, fts_mode={}, cap={})",
+            "Synced {} files ({} unchanged, {} noise-skipped, {} errors, +{} turns) in {:.2}s -> {} ({:.1} MB, fts_mode={}, cap={})",
             summary.files_synced,
             summary.files_skipped_unchanged,
+            summary.files_skipped_noise,
             summary.files_errored,
             summary.turns_added,
             summary.elapsed_ms as f64 / 1000.0,
