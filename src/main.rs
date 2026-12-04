@@ -1,3 +1,5 @@
+mod memory;
+
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -20,9 +22,13 @@ const MAX_MATCHES_PER_SESSION: usize = 2;
 #[derive(Parser)]
 #[command(
     name = "search-sessions",
-    about = "Search Claude Code, OpenClaw session history, or Obsidian vaults"
+    about = "Search Claude Code, Codex, agy, OpenClaw session history, or Obsidian vaults",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<memory::MemoryCommand>,
+
     /// Search query (words are ANDed together)
     query: Vec<String>,
 
@@ -142,7 +148,7 @@ struct ObsidianMatch {
 const DEFAULT_CONFIG_DIR: &str = ".claude";
 
 /// Every `~/.claude*` directory that holds a `projects/` folder, default profile first.
-fn claude_config_dirs() -> Vec<PathBuf> {
+pub(crate) fn claude_config_dirs() -> Vec<PathBuf> {
     let home = dirs::home_dir().expect("Cannot determine home directory");
     let mut dirs: Vec<PathBuf> = fs::read_dir(&home)
         .into_iter()
@@ -165,7 +171,7 @@ fn is_default_config_dir(config_dir: &Path) -> bool {
         .is_some_and(|n| n == DEFAULT_CONFIG_DIR)
 }
 
-fn resume_command(config_dir: Option<&Path>, project: &str, session_id: &str) -> String {
+pub(crate) fn resume_command(config_dir: Option<&Path>, project: &str, session_id: &str) -> String {
     let env = config_dir
         .filter(|dir| !is_default_config_dir(dir))
         .map(|dir| {
@@ -185,7 +191,7 @@ fn openclaw_sessions_dir(agent: &str) -> PathBuf {
         .join("sessions")
 }
 
-fn format_date(iso_str: &str) -> String {
+pub(crate) fn format_date(iso_str: &str) -> String {
     if iso_str.is_empty() {
         return "unknown".to_string();
     }
@@ -205,7 +211,7 @@ fn format_date(iso_str: &str) -> String {
     iso_str.chars().take(16).collect()
 }
 
-fn format_project_path(path: &str) -> String {
+pub(crate) fn format_project_path(path: &str) -> String {
     if let Some(home) = dirs::home_dir() {
         let home_str = home.to_string_lossy();
         if let Some(rest) = path.strip_prefix(home_str.as_ref()) {
@@ -226,9 +232,9 @@ fn truncate(s: &str, max_len: usize) -> String {
 // ─── Date Range Filtering ───────────────────────────────────────────
 
 #[derive(Clone)]
-struct DateRange {
-    since: Option<DateTime<Utc>>,
-    until: Option<DateTime<Utc>>,
+pub(crate) struct DateRange {
+    pub(crate) since: Option<DateTime<Utc>>,
+    pub(crate) until: Option<DateTime<Utc>>,
 }
 
 impl DateRange {
@@ -375,7 +381,7 @@ fn parse_human_date(s: &str) -> Result<ParsedDate, String> {
 }
 
 /// Build a DateRange from CLI args
-fn build_date_range(
+pub(crate) fn build_date_range(
     since: Option<&str>,
     until: Option<&str>,
     date: Option<&str>,
@@ -635,7 +641,7 @@ fn extract_content_array(content: &serde_json::Value) -> String {
     }
 }
 
-fn floor_char_boundary(s: &str, index: usize) -> usize {
+pub(crate) fn floor_char_boundary(s: &str, index: usize) -> usize {
     if index >= s.len() {
         return s.len();
     }
@@ -913,7 +919,7 @@ fn find_jsonl_files(base: &Path, exclude_subagents: bool, exclude_deleted: bool)
 
 /// Mirror Claude Code's project-folder encoding: every non-alphanumeric char → '-'.
 /// e.g. `/Users/arjun/Documents/sandbox/hypeo` → `-Users-arjun-Documents-sandbox-hypeo`.
-fn encode_project_folder(path: &str) -> String {
+pub(crate) fn encode_project_folder(path: &str) -> String {
     path.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect()
@@ -1818,6 +1824,14 @@ fn print_obsidian_results(matches: &[ObsidianMatch], query: &str, limit: usize, 
 
 fn main() {
     let cli = Cli::parse();
+
+    if let Some(cmd) = cli.command {
+        if let Err(e) = memory::dispatch(cmd) {
+            eprintln!("ERROR: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let query = cli.query.join(" ");
     if query.is_empty() {

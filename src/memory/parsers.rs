@@ -1,0 +1,1748 @@
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
+
+use crate::{encode_project_folder, floor_char_boundary, format_project_path, resume_command};
+
+use super::Harness;
+
+#[derive(Debug, Clone)]
+pub struct ParsedTurn {
+    pub seq: i64,
+    pub timestamp: String,
+    pub role: String,
+    pub tool_name: Option<String>,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionPatch {
+    pub session_id: String,
+    pub harness: Harness,
+    pub profile: String,
+    pub project_path: Option<String>,
+    pub git_branch: Option<String>,
+    pub title: Option<String>,
+    pub started_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub is_subagent: bool,
+    pub parent_session_id: Option<String>,
+    pub preview: Option<String>,
+    pub source_path: String,
+    pub resume_cmd: Option<String>,
+    pub turns: Vec<ParsedTurn>,
+    pub new_byte_offset: u64,
+    pub last_seq: i64,
+    pub file_size: u64,
+    pub mtime_ns: i64,
+    pub full_replace: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgySummary {
+    pub title: String,
+    pub project_path: String,
+    pub agent_name: String,
+    pub parent_conversation_id: String,
+    pub last_modified_time: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaudeIndexMeta {
+    pub project_path: String,
+    pub summary: String,
+}
+
+pub fn load_agy_summaries(agy_dir: &Path) -> HashMap<String, AgySummary> {
+    let mut map = HashMap::new();
+    let db_path = agy_dir.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return map;
+    }
+    let uri = format!("file:{}?mode=ro&immutable=1", db_path.display());
+    let Ok(conn) = Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    ) else {
+        return map;
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id, title, workspace_uris, agent_name,
+                parent_conversation_id, last_modified_time
+         FROM conversation_summaries",
+    ) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1).unwrap_or_default(),
+            r.get::<_, String>(2).unwrap_or_default(),
+            r.get::<_, String>(3).unwrap_or_default(),
+            r.get::<_, String>(4).unwrap_or_default(),
+            r.get::<_, String>(5).unwrap_or_default(),
+        ))
+    }) else {
+        return map;
+    };
+    for row in rows.flatten() {
+        let (conv_id, title, workspace_uris, agent_name, parent_id, last_mod) = row;
+        let project_path = parse_agy_workspace_uri(&workspace_uris);
+        map.insert(
+            conv_id,
+            AgySummary {
+                title,
+                project_path,
+                agent_name,
+                parent_conversation_id: parent_id,
+                last_modified_time: normalize_timestamp(&last_mod),
+            },
+        );
+    }
+    map
+}
+
+fn parse_agy_workspace_uri(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let first = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(trimmed)
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .unwrap_or_default()
+    } else {
+        trimmed.to_string()
+    };
+    first
+        .strip_prefix("file://")
+        .unwrap_or(&first)
+        .to_string()
+}
+
+pub fn load_claude_index_meta(config_dirs: &[PathBuf]) -> HashMap<String, ClaudeIndexMeta> {
+    let mut map = HashMap::new();
+    for cfg in config_dirs {
+        let projects = cfg.join("projects");
+        let Ok(entries) = fs::read_dir(&projects) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let idx_path = entry.path().join("sessions-index.json");
+            if !idx_path.is_file() {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&idx_path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let orig_path = val
+                .get("originalPath")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let Some(arr) = val.get("entries").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for item in arr {
+                let Some(sid) = item.get("sessionId").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if sid.is_empty() {
+                    continue;
+                }
+                let proj = item
+                    .get("projectPath")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&orig_path)
+                    .to_string();
+                let summary = item
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                map.insert(
+                    sid.to_string(),
+                    ClaudeIndexMeta {
+                        project_path: proj,
+                        summary,
+                    },
+                );
+            }
+        }
+    }
+    map
+}
+
+// ─── Shared Helpers ─────────────────────────────────────────────────
+
+#[inline]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+pub fn sanitize_text(s: &str) -> String {
+    if s.contains('\0') {
+        s.replace('\0', "")
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn cap_content(text: String, max_bytes: usize) -> (String, bool) {
+    let clean = sanitize_text(&text);
+    if max_bytes == 0 || clean.len() <= max_bytes {
+        return (clean, false);
+    }
+    let total = clean.len();
+    let cut = floor_char_boundary(&clean, max_bytes);
+    (
+        format!("{}\n... [truncated, {} bytes total]", &clean[..cut], total),
+        true,
+    )
+}
+
+pub fn make_preview(text: &str) -> String {
+    let collapsed: String = text
+        .split_whitespace()
+        .take(40)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.len() <= 160 {
+        collapsed
+    } else {
+        let cut = floor_char_boundary(&collapsed, 160);
+        format!("{}...", &collapsed[..cut])
+    }
+}
+
+pub fn mtime_to_iso(mtime: SystemTime) -> String {
+    let dt: DateTime<Utc> = mtime.into();
+    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+pub fn mtime_to_ns(mtime: SystemTime) -> i64 {
+    mtime
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+pub fn normalize_timestamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return dt.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    }
+    // Handle space separator like "2026-12-04 01:42:41.248873+00:00"
+    if trimmed.len() >= 19 && trimmed.as_bytes().get(10) == Some(&b' ') {
+        let mut fixed = trimmed.to_string();
+        fixed.replace_range(10..11, "T");
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&fixed) {
+            return dt.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        }
+        // Fallback: slice YYYY-MM-DDTHH:MM:SSZ
+        return format!("{}Z", &fixed[..19]);
+    }
+    if trimmed.ends_with('z') {
+        let mut fixed = trimmed.to_string();
+        fixed.pop();
+        fixed.push('Z');
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&fixed) {
+            return dt.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_preview_worthy_user_text(text: &str) -> bool {
+    let t = text.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    !(t.starts_with("<system-reminder>")
+        || t.starts_with("<local-command-caveat>")
+        || t.starts_with("<command-name>")
+        || t.starts_with("<environment_context>")
+        || t.starts_with("<permissions instructions>")
+        || t.starts_with("<skills_instructions>")
+        || t.starts_with("# AGENTS.md")
+        || t.starts_with("<INSTRUCTIONS>"))
+}
+
+fn is_codex_boilerplate(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("<permissions instructions>")
+        || t.starts_with("<skills_instructions>")
+        || t.starts_with("<environment_context>")
+        || t.starts_with("# AGENTS.md instructions")
+        || t.starts_with("<INSTRUCTIONS>")
+        || t.starts_with("<collaboration_mode>")
+        || t.starts_with("<turn_aborted>")
+        || t.starts_with("<recommended_plugins>")
+        || t.starts_with("The following is the Codex agent history whose request action")
+}
+
+fn extract_claude_tool_result_text(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut parts = Vec::new();
+            for item in arr {
+                if let Some(t) = item.get("type").and_then(|v| v.as_str()) {
+                    match t {
+                        "text" => {
+                            if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                                parts.push(txt.to_string());
+                            }
+                        }
+                        "image" => parts.push("[image]".to_string()),
+                        _ => {}
+                    }
+                } else if let Some(s) = item.as_str() {
+                    parts.push(s.to_string());
+                }
+            }
+            parts.join("\n")
+        }
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn claude_line_maybe_relevant(line: &[u8]) -> bool {
+    contains_bytes(line, b"\"type\":\"user\"")
+        || contains_bytes(line, b"\"type\": \"user\"")
+        || contains_bytes(line, b"\"type\":\"assistant\"")
+        || contains_bytes(line, b"\"type\": \"assistant\"")
+        || contains_bytes(line, b"\"type\":\"custom-title\"")
+        || contains_bytes(line, b"\"type\": \"custom-title\"")
+        || contains_bytes(line, b"\"type\":\"ai-title\"")
+        || contains_bytes(line, b"\"type\": \"ai-title\"")
+        || contains_bytes(line, b"\"type\":\"summary\"")
+        || contains_bytes(line, b"\"type\": \"summary\"")
+}
+
+// ─── Claude Code Parser ─────────────────────────────────────────────
+
+pub fn parse_claude_file(
+    path: &Path,
+    profile: &str,
+    config_dir: &Path,
+    start_offset: u64,
+    start_seq: i64,
+    tool_result_cap: usize,
+    index_meta: &HashMap<String, ClaudeIndexMeta>,
+) -> Result<SessionPatch, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let file_size = meta.len();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let mtime_ns = mtime_to_ns(mtime);
+    let fallback_ts = mtime_to_iso(mtime);
+
+    let full_replace = start_offset == 0 || file_size < start_offset;
+    let seek_pos = if full_replace { 0 } else { start_offset };
+    let mut next_seq = if full_replace { 0 } else { start_seq };
+
+    // Determine session_id and subagent hierarchy from path
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+    let is_subagent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "subagents");
+
+    let (session_id, parent_session_id, resume_target_id, project_folder_name) = if is_subagent {
+        let parent_dir = path.parent().and_then(|p| p.parent());
+        let parent_native = parent_dir
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
+        let proj_folder = parent_dir
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        (
+            format!("claude:{parent_native}/{stem}"),
+            Some(format!("claude:{parent_native}")),
+            parent_native.to_string(),
+            proj_folder,
+        )
+    } else {
+        let proj_folder = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        (
+            format!("claude:{stem}"),
+            None,
+            stem.to_string(),
+            proj_folder,
+        )
+    };
+
+    let idx_entry = index_meta.get(&resume_target_id);
+    let mut project_path: Option<String> = idx_entry
+        .map(|e| e.project_path.clone())
+        .filter(|s| !s.is_empty());
+    let mut canonical_project_found = project_path
+        .as_deref()
+        .is_some_and(|p| encode_project_folder(p) == project_folder_name);
+    let mut git_branch: Option<String> = None;
+    let mut custom_title: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut summary_title: Option<String> = idx_entry
+        .map(|e| e.summary.clone())
+        .filter(|s| !s.is_empty());
+    let mut started_at: Option<String> = None;
+    let mut updated_at: Option<String> = None;
+    let mut preview: Option<String> = None;
+    let mut turns: Vec<ParsedTurn> = Vec::new();
+
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    if seek_pos > 0 {
+        file.seek(SeekFrom::Start(seek_pos))
+            .map_err(|e| format!("seek {}: {e}", path.display()))?;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut byte_offset = seek_pos;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
+
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let ends_with_nl = line_buf.last() == Some(&b'\n');
+
+        if !claude_line_maybe_relevant(&line_buf) {
+            if ends_with_nl {
+                byte_offset += n as u64;
+            }
+            continue;
+        }
+
+        let record: Value = match serde_json::from_slice(&line_buf) {
+            Ok(v) => {
+                byte_offset += n as u64;
+                v
+            }
+            Err(_) => {
+                if ends_with_nl {
+                    byte_offset += n as u64;
+                }
+                continue;
+            }
+        };
+
+        let Some(rec_type) = record.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+
+        match rec_type {
+            "custom-title" => {
+                if let Some(t) = record.get("customTitle").and_then(|v| v.as_str()) {
+                    let clean = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !clean.is_empty() {
+                        custom_title = Some(clean);
+                    }
+                }
+                continue;
+            }
+            "ai-title" => {
+                if let Some(t) = record.get("aiTitle").and_then(|v| v.as_str()) {
+                    let clean = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !clean.is_empty() {
+                        ai_title = Some(clean);
+                    }
+                }
+                continue;
+            }
+            "summary" => {
+                if let Some(t) = record.get("summary").and_then(|v| v.as_str()) {
+                    let clean = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !clean.is_empty() {
+                        summary_title = Some(clean);
+                    }
+                }
+                continue;
+            }
+            "user" | "assistant" => {}
+            _ => continue,
+        }
+
+        if let Some(cwd) = record.get("cwd").and_then(|v| v.as_str())
+            && !cwd.is_empty()
+        {
+            if !canonical_project_found && encode_project_folder(cwd) == project_folder_name {
+                project_path = Some(cwd.to_string());
+                canonical_project_found = true;
+            } else if project_path.is_none() {
+                project_path = Some(cwd.to_string());
+            }
+        }
+        if git_branch.is_none()
+            && let Some(br) = record.get("gitBranch").and_then(|v| v.as_str())
+            && !br.is_empty()
+        {
+            git_branch = Some(br.to_string());
+        }
+
+        let ts_raw = record
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ts = {
+            let norm = normalize_timestamp(ts_raw);
+            if norm.is_empty() {
+                fallback_ts.clone()
+            } else {
+                norm
+            }
+        };
+        if started_at.is_none() {
+            started_at = Some(ts.clone());
+        }
+        updated_at = Some(ts.clone());
+
+        let Some(content) = record.get("message").and_then(|m| m.get("content")) else {
+            continue;
+        };
+
+        match content {
+            Value::String(s) => {
+                let clean = sanitize_text(s);
+                if !clean.trim().is_empty() {
+                    if rec_type == "user" && preview.is_none() && is_preview_worthy_user_text(&clean)
+                    {
+                        preview = Some(make_preview(&clean));
+                    }
+                    turns.push(ParsedTurn {
+                        seq: next_seq,
+                        timestamp: ts,
+                        role: rec_type.to_string(),
+                        tool_name: None,
+                        content: clean,
+                        truncated: false,
+                    });
+                    next_seq += 1;
+                }
+            }
+            Value::Array(arr) => {
+                let mut text_buf: Vec<String> = Vec::new();
+                let flush_text = |text_buf: &mut Vec<String>,
+                                  turns: &mut Vec<ParsedTurn>,
+                                  next_seq: &mut i64,
+                                  preview: &mut Option<String>| {
+                    if text_buf.is_empty() {
+                        return;
+                    }
+                    let joined = sanitize_text(&text_buf.join("\n"));
+                    text_buf.clear();
+                    if joined.trim().is_empty() {
+                        return;
+                    }
+                    if rec_type == "user"
+                        && preview.is_none()
+                        && is_preview_worthy_user_text(&joined)
+                    {
+                        *preview = Some(make_preview(&joined));
+                    }
+                    turns.push(ParsedTurn {
+                        seq: *next_seq,
+                        timestamp: ts.clone(),
+                        role: rec_type.to_string(),
+                        tool_name: None,
+                        content: joined,
+                        truncated: false,
+                    });
+                    *next_seq += 1;
+                };
+
+                for block in arr {
+                    let Some(bt) = block.get("type").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    match bt {
+                        "text" => {
+                            if let Some(txt) = block.get("text").and_then(|v| v.as_str())
+                                && !txt.trim().is_empty()
+                            {
+                                text_buf.push(txt.to_string());
+                            }
+                        }
+                        "image" => {
+                            text_buf.push("[image]".to_string());
+                        }
+                        "thinking" => {
+                            flush_text(&mut text_buf, &mut turns, &mut next_seq, &mut preview);
+                            if let Some(th) = block.get("thinking").and_then(|v| v.as_str()) {
+                                let clean = sanitize_text(th);
+                                if !clean.trim().is_empty() {
+                                    turns.push(ParsedTurn {
+                                        seq: next_seq,
+                                        timestamp: ts.clone(),
+                                        role: "thinking".to_string(),
+                                        tool_name: None,
+                                        content: clean,
+                                        truncated: false,
+                                    });
+                                    next_seq += 1;
+                                }
+                            }
+                        }
+                        "tool_use" | "server_tool_use" => {
+                            flush_text(&mut text_buf, &mut turns, &mut next_seq, &mut preview);
+                            let name = block
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown")
+                                .to_string();
+                            let input_str = block
+                                .get("input")
+                                .map(|v| v.to_string())
+                                .unwrap_or_default();
+                            let (capped, truncated) =
+                                cap_content(format!("{name}: {input_str}"), tool_result_cap);
+                            turns.push(ParsedTurn {
+                                seq: next_seq,
+                                timestamp: ts.clone(),
+                                role: "tool_use".to_string(),
+                                tool_name: Some(name),
+                                content: capped,
+                                truncated,
+                            });
+                            next_seq += 1;
+                        }
+                        "tool_result" => {
+                            flush_text(&mut text_buf, &mut turns, &mut next_seq, &mut preview);
+                            let raw_res = block
+                                .get("content")
+                                .map(extract_claude_tool_result_text)
+                                .unwrap_or_default();
+                            if !raw_res.trim().is_empty() {
+                                let (capped, truncated) = cap_content(raw_res, tool_result_cap);
+                                turns.push(ParsedTurn {
+                                    seq: next_seq,
+                                    timestamp: ts.clone(),
+                                    role: "tool_result".to_string(),
+                                    tool_name: None,
+                                    content: capped,
+                                    truncated,
+                                });
+                                next_seq += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                flush_text(&mut text_buf, &mut turns, &mut next_seq, &mut preview);
+            }
+            _ => {}
+        }
+    }
+
+    let title = custom_title.or(ai_title).or(summary_title);
+    let final_proj = project_path.or_else(|| {
+        if full_replace && !project_folder_name.is_empty() {
+            Some(project_folder_name.clone())
+        } else {
+            None
+        }
+    });
+    let resume = final_proj.as_deref().map(|p| {
+        let short = format_project_path(p);
+        resume_command(Some(config_dir), &short, &resume_target_id)
+    });
+
+    Ok(SessionPatch {
+        session_id,
+        harness: Harness::Claude,
+        profile: profile.to_string(),
+        project_path: final_proj,
+        git_branch,
+        title,
+        started_at: started_at.or_else(|| if full_replace { Some(fallback_ts.clone()) } else { None }),
+        updated_at: updated_at.or_else(|| if full_replace { Some(fallback_ts) } else { None }),
+        is_subagent,
+        parent_session_id,
+        preview,
+        source_path: path.to_string_lossy().into_owned(),
+        resume_cmd: resume,
+        turns,
+        new_byte_offset: byte_offset,
+        last_seq: next_seq - 1,
+        file_size,
+        mtime_ns,
+        full_replace,
+    })
+}
+
+// ─── Codex Parser ───────────────────────────────────────────────────
+
+fn codex_line_maybe_relevant(line: &[u8]) -> bool {
+    contains_bytes(line, b"\"session_meta\"")
+        || contains_bytes(line, b"\"response_item\"")
+        || contains_bytes(line, b"\"type\":\"message\"")
+        || contains_bytes(line, b"\"type\": \"message\"")
+        || contains_bytes(line, b"\"type\":\"function_call")
+        || contains_bytes(line, b"\"type\": \"function_call")
+}
+
+fn codex_session_id_from_filename(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+    // rollout-2026-12-03T15-55-33-<uuid> -> extract trailing UUID if present
+    if let Some(rest) = stem.strip_prefix("rollout-") {
+        if rest.len() > 20 {
+            return rest[20..].to_string();
+        }
+    }
+    stem.to_string()
+}
+
+pub fn parse_codex_file(
+    path: &Path,
+    profile: &str,
+    start_offset: u64,
+    start_seq: i64,
+    tool_result_cap: usize,
+) -> Result<SessionPatch, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let file_size = meta.len();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let mtime_ns = mtime_to_ns(mtime);
+    let fallback_ts = mtime_to_iso(mtime);
+
+    let full_replace = start_offset == 0 || file_size < start_offset;
+    let seek_pos = if full_replace { 0 } else { start_offset };
+    let mut next_seq = if full_replace { 0 } else { start_seq };
+
+    let mut native_id = codex_session_id_from_filename(path);
+    let mut project_path: Option<String> = None;
+    let mut git_branch: Option<String> = None;
+    let mut is_subagent = false;
+    let mut started_at: Option<String> = None;
+    let mut updated_at: Option<String> = None;
+    let mut preview: Option<String> = None;
+    let mut turns: Vec<ParsedTurn> = Vec::new();
+
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    if seek_pos > 0 {
+        file.seek(SeekFrom::Start(seek_pos))
+            .map_err(|e| format!("seek {}: {e}", path.display()))?;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut byte_offset = seek_pos;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut line_idx = 0usize;
+
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let ends_with_nl = line_buf.last() == Some(&b'\n');
+        let is_first = line_idx == 0 && seek_pos == 0;
+        line_idx += 1;
+
+        if !is_first && !codex_line_maybe_relevant(&line_buf) {
+            if ends_with_nl {
+                byte_offset += n as u64;
+            }
+            continue;
+        }
+
+        let record: Value = match serde_json::from_slice(&line_buf) {
+            Ok(v) => {
+                byte_offset += n as u64;
+                v
+            }
+            Err(_) => {
+                if ends_with_nl {
+                    byte_offset += n as u64;
+                }
+                continue;
+            }
+        };
+
+        let rec_type = record.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let ts_raw = record
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ts = {
+            let norm = normalize_timestamp(ts_raw);
+            if norm.is_empty() {
+                fallback_ts.clone()
+            } else {
+                norm
+            }
+        };
+
+        if rec_type == "session_meta" {
+            if let Some(p) = record.get("payload") {
+                // Skip Codex's internal sandbox-approval guardian classifier subagents:
+                // they duplicate the parent rollout wrapped in a safety-review prompt (~45% of Codex files).
+                let is_guardian = p
+                    .get("thread_source")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s == "guardian_review")
+                    || p.get("source")
+                        .and_then(|s| s.get("subagent"))
+                        .and_then(|sa| sa.get("other"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s == "guardian");
+                if is_guardian {
+                    return Ok(SessionPatch {
+                        session_id: format!("codex:{native_id}"),
+                        harness: Harness::Codex,
+                        profile: profile.to_string(),
+                        project_path: None,
+                        git_branch: None,
+                        title: None,
+                        started_at: None,
+                        updated_at: None,
+                        is_subagent: true,
+                        parent_session_id: None,
+                        preview: None,
+                        source_path: path.to_string_lossy().into_owned(),
+                        resume_cmd: None,
+                        turns: Vec::new(),
+                        new_byte_offset: file_size,
+                        last_seq: -1,
+                        file_size,
+                        mtime_ns,
+                        full_replace: true,
+                    });
+                }
+                if p.get("source").and_then(|s| s.get("subagent")).is_some()
+                    || p.get("thread_source")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s == "subagent")
+                {
+                    is_subagent = true;
+                }
+                if let Some(id) = p
+                    .get("id")
+                    .or_else(|| p.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    && !id.is_empty()
+                {
+                    native_id = id.to_string();
+                }
+                if let Some(cwd) = p.get("cwd").and_then(|v| v.as_str())
+                    && !cwd.is_empty()
+                {
+                    project_path = Some(cwd.to_string());
+                }
+                if let Some(br) = p
+                    .get("git")
+                    .and_then(|g| g.get("branch"))
+                    .and_then(|v| v.as_str())
+                    && !br.is_empty()
+                {
+                    git_branch = Some(br.to_string());
+                }
+                if let Some(pts) = p.get("timestamp").and_then(|v| v.as_str()) {
+                    let norm = normalize_timestamp(pts);
+                    if !norm.is_empty() && started_at.is_none() {
+                        started_at = Some(norm);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Legacy Codex line 0 without "type": "session_meta"
+        if is_first && rec_type.is_empty() && record.get("id").is_some() {
+            if let Some(id) = record.get("id").and_then(|v| v.as_str())
+                && !id.is_empty()
+            {
+                native_id = id.to_string();
+            }
+            if let Some(cwd) = record.get("cwd").and_then(|v| v.as_str())
+                && !cwd.is_empty()
+            {
+                project_path = Some(cwd.to_string());
+            }
+            if let Some(br) = record
+                .get("git")
+                .and_then(|g| g.get("branch"))
+                .and_then(|v| v.as_str())
+                && !br.is_empty()
+            {
+                git_branch = Some(br.to_string());
+            }
+            if started_at.is_none() {
+                started_at = Some(ts);
+            }
+            continue;
+        }
+
+        let payload = if rec_type == "response_item" {
+            match record.get("payload") {
+                Some(p) => p,
+                None => continue,
+            }
+        } else if rec_type == "message"
+            || rec_type == "function_call"
+            || rec_type == "function_call_output"
+        {
+            &record
+        } else {
+            continue;
+        };
+
+        let ptype = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ptype {
+            "message" => {
+                let raw_role = payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                let role = match raw_role {
+                    "user" => "user",
+                    "assistant" => "assistant",
+                    "developer" | "system" => "system",
+                    _ => continue,
+                };
+                let mut parts = Vec::new();
+                if let Some(arr) = payload.get("content").and_then(|v| v.as_array()) {
+                    for b in arr {
+                        let bt = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if bt == "input_image" || bt == "image" {
+                            parts.push("[image]".to_string());
+                        } else if let Some(txt) = b.get("text").and_then(|v| v.as_str())
+                            && !txt.trim().is_empty()
+                        {
+                            parts.push(txt.to_string());
+                        }
+                    }
+                } else if let Some(s) = payload.get("content").and_then(|v| v.as_str())
+                    && !s.trim().is_empty()
+                {
+                    parts.push(s.to_string());
+                }
+                if parts.is_empty() {
+                    continue;
+                }
+                let text = sanitize_text(&parts.join("\n"));
+                // Drop repetitive harness prompt injections (<permissions instructions>, <skills_instructions>, etc.)
+                if (role == "system" || role == "user") && is_codex_boilerplate(&text) {
+                    continue;
+                }
+                if started_at.is_none() {
+                    started_at = Some(ts.clone());
+                }
+                updated_at = Some(ts.clone());
+                if role == "user" && preview.is_none() && is_preview_worthy_user_text(&text) {
+                    preview = Some(make_preview(&text));
+                }
+                turns.push(ParsedTurn {
+                    seq: next_seq,
+                    timestamp: ts,
+                    role: role.to_string(),
+                    tool_name: None,
+                    content: text,
+                    truncated: false,
+                });
+                next_seq += 1;
+            }
+            "function_call" | "custom_tool_call" => {
+                let name = payload
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let args_val = payload
+                    .get("arguments")
+                    .or_else(|| payload.get("input"))
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                let (capped, truncated) =
+                    cap_content(format!("{name}: {args_val}"), tool_result_cap);
+                if started_at.is_none() {
+                    started_at = Some(ts.clone());
+                }
+                updated_at = Some(ts.clone());
+                turns.push(ParsedTurn {
+                    seq: next_seq,
+                    timestamp: ts,
+                    role: "tool_use".to_string(),
+                    tool_name: Some(name),
+                    content: capped,
+                    truncated,
+                });
+                next_seq += 1;
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                let out_str = payload
+                    .get("output")
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                if out_str.trim().is_empty() {
+                    continue;
+                }
+                let (capped, truncated) = cap_content(out_str, tool_result_cap);
+                if started_at.is_none() {
+                    started_at = Some(ts.clone());
+                }
+                updated_at = Some(ts.clone());
+                turns.push(ParsedTurn {
+                    seq: next_seq,
+                    timestamp: ts,
+                    role: "tool_result".to_string(),
+                    tool_name: None,
+                    content: capped,
+                    truncated,
+                });
+                next_seq += 1;
+            }
+            "reasoning" => {
+                let mut parts = Vec::new();
+                if let Some(arr) = payload.get("summary").and_then(|v| v.as_array()) {
+                    for b in arr {
+                        if let Some(txt) = b.get("text").and_then(|v| v.as_str())
+                            && !txt.trim().is_empty()
+                        {
+                            parts.push(txt.to_string());
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    let clean = sanitize_text(&parts.join("\n"));
+                    if started_at.is_none() {
+                        started_at = Some(ts.clone());
+                    }
+                    updated_at = Some(ts.clone());
+                    turns.push(ParsedTurn {
+                        seq: next_seq,
+                        timestamp: ts,
+                        role: "thinking".to_string(),
+                        tool_name: None,
+                        content: clean,
+                        truncated: false,
+                    });
+                    next_seq += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let resume = project_path
+        .as_deref()
+        .map(|p| format!("cd {} && codex resume {}", format_project_path(p), native_id))
+        .or_else(|| {
+            if full_replace {
+                Some(format!("codex resume {native_id}"))
+            } else {
+                None
+            }
+        });
+
+    Ok(SessionPatch {
+        session_id: format!("codex:{native_id}"),
+        harness: Harness::Codex,
+        profile: profile.to_string(),
+        project_path: project_path.or_else(|| {
+            if full_replace {
+                Some("unknown".to_string())
+            } else {
+                None
+            }
+        }),
+        git_branch,
+        title: None,
+        started_at: started_at.or_else(|| if full_replace { Some(fallback_ts.clone()) } else { None }),
+        updated_at: updated_at.or_else(|| if full_replace { Some(fallback_ts) } else { None }),
+        is_subagent,
+        parent_session_id: None,
+        preview,
+        source_path: path.to_string_lossy().into_owned(),
+        resume_cmd: resume,
+        turns,
+        new_byte_offset: byte_offset,
+        last_seq: next_seq - 1,
+        file_size,
+        mtime_ns,
+        full_replace,
+    })
+}
+
+// ─── Agy (Antigravity) Parser ───────────────────────────────────────
+
+pub fn parse_agy_file(
+    path: &Path,
+    conv_id: &str,
+    start_offset: u64,
+    start_seq: i64,
+    tool_result_cap: usize,
+    summaries: &HashMap<String, AgySummary>,
+) -> Result<SessionPatch, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let file_size = meta.len();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let mtime_ns = mtime_to_ns(mtime);
+    let fallback_ts = mtime_to_iso(mtime);
+
+    let full_replace = start_offset == 0 || file_size < start_offset;
+    let seek_pos = if full_replace { 0 } else { start_offset };
+    let mut next_seq = if full_replace { 0 } else { start_seq };
+
+    let summary = summaries.get(conv_id);
+    let project_path = summary
+        .map(|s| s.project_path.clone())
+        .filter(|s| !s.is_empty());
+    let title = summary
+        .map(|s| {
+            if !s.title.is_empty() {
+                s.title.clone()
+            } else if !s.agent_name.is_empty() {
+                format!("[{}]", s.agent_name)
+            } else {
+                String::new()
+            }
+        })
+        .filter(|s| !s.is_empty());
+    let parent_session_id = summary
+        .map(|s| s.parent_conversation_id.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|p| format!("agy:{p}"));
+    let is_subagent = parent_session_id.is_some();
+
+    let mut started_at: Option<String> = None;
+    let mut updated_at: Option<String> = None;
+    let mut preview: Option<String> = None;
+    let mut turns: Vec<ParsedTurn> = Vec::new();
+
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    if seek_pos > 0 {
+        file.seek(SeekFrom::Start(seek_pos))
+            .map_err(|e| format!("seek {}: {e}", path.display()))?;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut byte_offset = seek_pos;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
+
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let ends_with_nl = line_buf.last() == Some(&b'\n');
+
+        let record: Value = match serde_json::from_slice(&line_buf) {
+            Ok(v) => {
+                byte_offset += n as u64;
+                v
+            }
+            Err(_) => {
+                if ends_with_nl {
+                    byte_offset += n as u64;
+                }
+                continue;
+            }
+        };
+
+        let Some(rec_type) = record.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let ts_raw = record
+            .get("created_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ts = {
+            let norm = normalize_timestamp(ts_raw);
+            if norm.is_empty() {
+                fallback_ts.clone()
+            } else {
+                norm
+            }
+        };
+
+        match rec_type {
+            "USER_INPUT" => {
+                let txt = record
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let clean = sanitize_text(txt);
+                if !clean.trim().is_empty() {
+                    if started_at.is_none() {
+                        started_at = Some(ts.clone());
+                    }
+                    updated_at = Some(ts.clone());
+                    if preview.is_none() {
+                        preview = Some(make_preview(&clean));
+                    }
+                    turns.push(ParsedTurn {
+                        seq: next_seq,
+                        timestamp: ts,
+                        role: "user".to_string(),
+                        tool_name: None,
+                        content: clean,
+                        truncated: false,
+                    });
+                    next_seq += 1;
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                if let Some(th) = record.get("thinking").and_then(|v| v.as_str()) {
+                    let clean = sanitize_text(th);
+                    if !clean.trim().is_empty() {
+                        if started_at.is_none() {
+                            started_at = Some(ts.clone());
+                        }
+                        updated_at = Some(ts.clone());
+                        turns.push(ParsedTurn {
+                            seq: next_seq,
+                            timestamp: ts.clone(),
+                            role: "thinking".to_string(),
+                            tool_name: None,
+                            content: clean,
+                            truncated: false,
+                        });
+                        next_seq += 1;
+                    }
+                }
+                if let Some(txt) = record.get("content").and_then(|v| v.as_str()) {
+                    let clean = sanitize_text(txt);
+                    if !clean.trim().is_empty() {
+                        if started_at.is_none() {
+                            started_at = Some(ts.clone());
+                        }
+                        updated_at = Some(ts.clone());
+                        turns.push(ParsedTurn {
+                            seq: next_seq,
+                            timestamp: ts.clone(),
+                            role: "assistant".to_string(),
+                            tool_name: None,
+                            content: clean,
+                            truncated: false,
+                        });
+                        next_seq += 1;
+                    }
+                }
+                if let Some(calls) = record.get("tool_calls").and_then(|v| v.as_array()) {
+                    for call in calls {
+                        let name = call
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let args_str = call
+                            .get("args")
+                            .map(|v| v.to_string())
+                            .unwrap_or_default();
+                        let (capped, truncated) =
+                            cap_content(format!("{name}: {args_str}"), tool_result_cap);
+                        if started_at.is_none() {
+                            started_at = Some(ts.clone());
+                        }
+                        updated_at = Some(ts.clone());
+                        turns.push(ParsedTurn {
+                            seq: next_seq,
+                            timestamp: ts.clone(),
+                            role: "tool_use".to_string(),
+                            tool_name: Some(name),
+                            content: capped,
+                            truncated,
+                        });
+                        next_seq += 1;
+                    }
+                }
+            }
+            "GENERIC" => {
+                let txt = record
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !txt.trim().is_empty() {
+                    let (capped, truncated) = cap_content(txt.to_string(), tool_result_cap);
+                    if started_at.is_none() {
+                        started_at = Some(ts.clone());
+                    }
+                    updated_at = Some(ts.clone());
+                    turns.push(ParsedTurn {
+                        seq: next_seq,
+                        timestamp: ts,
+                        role: "tool_result".to_string(),
+                        tool_name: None,
+                        content: capped,
+                        truncated,
+                    });
+                    next_seq += 1;
+                }
+            }
+            "ERROR_MESSAGE" => {
+                let txt = record
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let clean = sanitize_text(txt);
+                if !clean.trim().is_empty() {
+                    if started_at.is_none() {
+                        started_at = Some(ts.clone());
+                    }
+                    updated_at = Some(ts.clone());
+                    turns.push(ParsedTurn {
+                        seq: next_seq,
+                        timestamp: ts,
+                        role: "system".to_string(),
+                        tool_name: None,
+                        content: clean,
+                        truncated: false,
+                    });
+                    next_seq += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let proj_for_resume = project_path.as_deref().unwrap_or("");
+    let resume = if !proj_for_resume.is_empty() {
+        Some(format!(
+            "cd {} && agy --conversation {}",
+            format_project_path(proj_for_resume),
+            conv_id
+        ))
+    } else {
+        Some(format!("agy --conversation {conv_id}"))
+    };
+
+    let summary_mod = summary
+        .map(|s| s.last_modified_time.clone())
+        .filter(|s| !s.is_empty());
+
+    Ok(SessionPatch {
+        session_id: format!("agy:{conv_id}"),
+        harness: Harness::Agy,
+        profile: "antigravity-cli".to_string(),
+        project_path: project_path.or_else(|| {
+            if full_replace {
+                Some("unknown".to_string())
+            } else {
+                None
+            }
+        }),
+        git_branch: None,
+        title,
+        started_at: started_at.or_else(|| {
+            if full_replace {
+                summary_mod.clone().or_else(|| Some(fallback_ts.clone()))
+            } else {
+                None
+            }
+        }),
+        updated_at: updated_at.or_else(|| {
+            if full_replace {
+                summary_mod.or(Some(fallback_ts))
+            } else {
+                None
+            }
+        }),
+        is_subagent,
+        parent_session_id,
+        preview,
+        source_path: path.to_string_lossy().into_owned(),
+        resume_cmd: resume,
+        turns,
+        new_byte_offset: byte_offset,
+        last_seq: next_seq - 1,
+        file_size,
+        mtime_ns,
+        full_replace,
+    })
+}
+
+// ─── OMP (oh-my-pi) Parser ──────────────────────────────────────────
+
+fn omp_line_maybe_relevant(line: &[u8]) -> bool {
+    contains_bytes(line, b"\"type\":\"session\"")
+        || contains_bytes(line, b"\"type\": \"session\"")
+        || contains_bytes(line, b"\"type\":\"title\"")
+        || contains_bytes(line, b"\"type\": \"title\"")
+        || contains_bytes(line, b"\"type\":\"title_change\"")
+        || contains_bytes(line, b"\"type\": \"title_change\"")
+        || contains_bytes(line, b"\"type\":\"message\"")
+        || contains_bytes(line, b"\"type\": \"message\"")
+}
+
+fn omp_session_id_from_filename(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown");
+    // 2026-11-23T15-41-24-501Z_<uuid> -> trailing part after '_'
+    stem.rsplit_once('_')
+        .map(|(_, id)| id.to_string())
+        .unwrap_or_else(|| stem.to_string())
+}
+
+pub fn parse_omp_file(
+    path: &Path,
+    profile: &str,
+    start_offset: u64,
+    start_seq: i64,
+    tool_result_cap: usize,
+) -> Result<SessionPatch, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let file_size = meta.len();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let mtime_ns = mtime_to_ns(mtime);
+    let fallback_ts = mtime_to_iso(mtime);
+
+    let full_replace = start_offset == 0 || file_size < start_offset;
+    let seek_pos = if full_replace { 0 } else { start_offset };
+    let mut next_seq = if full_replace { 0 } else { start_seq };
+
+    let mut native_id = omp_session_id_from_filename(path);
+    let mut project_path: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut started_at: Option<String> = None;
+    let mut updated_at: Option<String> = None;
+    let mut preview: Option<String> = None;
+    let mut turns: Vec<ParsedTurn> = Vec::new();
+
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    if seek_pos > 0 {
+        file.seek(SeekFrom::Start(seek_pos))
+            .map_err(|e| format!("seek {}: {e}", path.display()))?;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut byte_offset = seek_pos;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
+
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let ends_with_nl = line_buf.last() == Some(&b'\n');
+
+        if !omp_line_maybe_relevant(&line_buf) {
+            if ends_with_nl {
+                byte_offset += n as u64;
+            }
+            continue;
+        }
+
+        let record: Value = match serde_json::from_slice(&line_buf) {
+            Ok(v) => {
+                byte_offset += n as u64;
+                v
+            }
+            Err(_) => {
+                if ends_with_nl {
+                    byte_offset += n as u64;
+                }
+                continue;
+            }
+        };
+
+        let Some(rec_type) = record.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+
+        match rec_type {
+            "session" => {
+                if let Some(id) = record.get("id").and_then(|v| v.as_str())
+                    && !id.is_empty()
+                {
+                    native_id = id.to_string();
+                }
+                if let Some(cwd) = record.get("cwd").and_then(|v| v.as_str())
+                    && !cwd.is_empty()
+                {
+                    project_path = Some(cwd.to_string());
+                }
+                if let Some(t) = record.get("title").and_then(|v| v.as_str()) {
+                    let clean = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !clean.is_empty() {
+                        title = Some(clean);
+                    }
+                }
+                if let Some(ts_raw) = record.get("timestamp").and_then(|v| v.as_str()) {
+                    let norm = normalize_timestamp(ts_raw);
+                    if !norm.is_empty() && started_at.is_none() {
+                        started_at = Some(norm);
+                    }
+                }
+            }
+            "title" | "title_change" => {
+                if let Some(t) = record.get("title").and_then(|v| v.as_str()) {
+                    let clean = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !clean.is_empty() {
+                        title = Some(clean);
+                    }
+                }
+            }
+            "message" => {
+                let ts_raw = record
+                    .get("timestamp")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let ts = {
+                    let norm = normalize_timestamp(ts_raw);
+                    if norm.is_empty() {
+                        fallback_ts.clone()
+                    } else {
+                        norm
+                    }
+                };
+                let Some(msg) = record.get("message") else {
+                    continue;
+                };
+                let Some(role) = msg.get("role").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                match role {
+                    "user" => {
+                        let content = msg.get("content").map(extract_claude_tool_result_text).unwrap_or_default();
+                        let clean = sanitize_text(&content);
+                        if !clean.trim().is_empty() {
+                            if started_at.is_none() {
+                                started_at = Some(ts.clone());
+                            }
+                            updated_at = Some(ts.clone());
+                            if preview.is_none() && is_preview_worthy_user_text(&clean) {
+                                preview = Some(make_preview(&clean));
+                            }
+                            turns.push(ParsedTurn {
+                                seq: next_seq,
+                                timestamp: ts,
+                                role: "user".to_string(),
+                                tool_name: None,
+                                content: clean,
+                                truncated: false,
+                            });
+                            next_seq += 1;
+                        }
+                    }
+                    "assistant" => {
+                        let Some(content) = msg.get("content") else {
+                            continue;
+                        };
+                        match content {
+                            Value::String(s) => {
+                                let clean = sanitize_text(s);
+                                if !clean.trim().is_empty() {
+                                    if started_at.is_none() {
+                                        started_at = Some(ts.clone());
+                                    }
+                                    updated_at = Some(ts.clone());
+                                    turns.push(ParsedTurn {
+                                        seq: next_seq,
+                                        timestamp: ts,
+                                        role: "assistant".to_string(),
+                                        tool_name: None,
+                                        content: clean,
+                                        truncated: false,
+                                    });
+                                    next_seq += 1;
+                                }
+                            }
+                            Value::Array(arr) => {
+                                let mut text_buf = Vec::new();
+                                let flush = |text_buf: &mut Vec<String>,
+                                             turns: &mut Vec<ParsedTurn>,
+                                             next_seq: &mut i64| {
+                                    if text_buf.is_empty() {
+                                        return;
+                                    }
+                                    let joined = sanitize_text(&text_buf.join("\n"));
+                                    text_buf.clear();
+                                    if joined.trim().is_empty() {
+                                        return;
+                                    }
+                                    turns.push(ParsedTurn {
+                                        seq: *next_seq,
+                                        timestamp: ts.clone(),
+                                        role: "assistant".to_string(),
+                                        tool_name: None,
+                                        content: joined,
+                                        truncated: false,
+                                    });
+                                    *next_seq += 1;
+                                };
+                                for block in arr {
+                                    let Some(bt) = block.get("type").and_then(|v| v.as_str()) else {
+                                        continue;
+                                    };
+                                    match bt {
+                                        "text" => {
+                                            if let Some(txt) = block.get("text").and_then(|v| v.as_str())
+                                                && !txt.trim().is_empty()
+                                            {
+                                                text_buf.push(txt.to_string());
+                                            }
+                                        }
+                                        "thinking" => {
+                                            flush(&mut text_buf, &mut turns, &mut next_seq);
+                                            if let Some(th) = block.get("thinking").and_then(|v| v.as_str()) {
+                                                let clean = sanitize_text(th);
+                                                if !clean.trim().is_empty() {
+                                                    turns.push(ParsedTurn {
+                                                        seq: next_seq,
+                                                        timestamp: ts.clone(),
+                                                        role: "thinking".to_string(),
+                                                        tool_name: None,
+                                                        content: clean,
+                                                        truncated: false,
+                                                    });
+                                                    next_seq += 1;
+                                                }
+                                            }
+                                        }
+                                        "toolCall" | "tool_use" => {
+                                            flush(&mut text_buf, &mut turns, &mut next_seq);
+                                            let name = block
+                                                .get("name")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("unknown")
+                                                .to_string();
+                                            let args_str = block
+                                                .get("arguments")
+                                                .or_else(|| block.get("input"))
+                                                .map(|v| v.to_string())
+                                                .unwrap_or_default();
+                                            let (capped, truncated) =
+                                                cap_content(format!("{name}: {args_str}"), tool_result_cap);
+                                            turns.push(ParsedTurn {
+                                                seq: next_seq,
+                                                timestamp: ts.clone(),
+                                                role: "tool_use".to_string(),
+                                                tool_name: Some(name),
+                                                content: capped,
+                                                truncated,
+                                            });
+                                            next_seq += 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                flush(&mut text_buf, &mut turns, &mut next_seq);
+                                if !turns.is_empty() {
+                                    if started_at.is_none() {
+                                        started_at = Some(ts.clone());
+                                    }
+                                    updated_at = Some(ts);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "toolResult" => {
+                        let tool_name = msg
+                            .get("toolName")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        let raw = msg
+                            .get("content")
+                            .map(extract_claude_tool_result_text)
+                            .unwrap_or_default();
+                        if !raw.trim().is_empty() {
+                            let (capped, truncated) = cap_content(raw, tool_result_cap);
+                            if started_at.is_none() {
+                                started_at = Some(ts.clone());
+                            }
+                            updated_at = Some(ts);
+                            turns.push(ParsedTurn {
+                                seq: next_seq,
+                                timestamp: updated_at.clone().unwrap_or_default(),
+                                role: "tool_result".to_string(),
+                                tool_name,
+                                content: capped,
+                                truncated,
+                            });
+                            next_seq += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let resume = project_path
+        .as_deref()
+        .map(|p| format!("cd {} && omp --resume {}", format_project_path(p), native_id))
+        .or_else(|| {
+            if full_replace {
+                Some(format!("omp --resume {native_id}"))
+            } else {
+                None
+            }
+        });
+
+    Ok(SessionPatch {
+        session_id: format!("omp:{native_id}"),
+        harness: Harness::Omp,
+        profile: profile.to_string(),
+        project_path: project_path.or_else(|| {
+            if full_replace {
+                Some("unknown".to_string())
+            } else {
+                None
+            }
+        }),
+        git_branch: None,
+        title,
+        started_at: started_at.or_else(|| if full_replace { Some(fallback_ts.clone()) } else { None }),
+        updated_at: updated_at.or_else(|| if full_replace { Some(fallback_ts) } else { None }),
+        is_subagent: false,
+        parent_session_id: None,
+        preview,
+        source_path: path.to_string_lossy().into_owned(),
+        resume_cmd: resume,
+        turns,
+        new_byte_offset: byte_offset,
+        last_seq: next_seq - 1,
+        file_size,
+        mtime_ns,
+        full_replace,
+    })
+}

@@ -1,0 +1,713 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use rayon::prelude::*;
+use rusqlite::{Connection, params};
+use serde::Serialize;
+
+use crate::claude_config_dirs;
+
+use super::db::{delete_session_turns, open_write};
+use super::parsers::{
+    AgySummary, ClaudeIndexMeta, SessionPatch, load_agy_summaries, load_claude_index_meta,
+    mtime_to_ns, parse_agy_file, parse_claude_file, parse_codex_file, parse_omp_file,
+};
+use super::{FtsMode, Harness, SyncArgs, default_db_path};
+
+#[derive(Debug, Clone)]
+struct DiscoveredFile {
+    harness: Harness,
+    profile: String,
+    config_dir: PathBuf,
+    /// For agy, holds the conversation_id folder name; unused for claude/codex.
+    native_hint: String,
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct Watermark {
+    file_size: u64,
+    mtime_ns: i64,
+    byte_offset: u64,
+    last_seq: i64,
+}
+
+#[derive(Serialize)]
+struct SyncSummary {
+    db_path: String,
+    fts_mode: String,
+    tool_result_cap: usize,
+    files_discovered: usize,
+    files_skipped_unchanged: usize,
+    files_synced: usize,
+    files_errored: usize,
+    turns_added: usize,
+    elapsed_ms: u128,
+    db_size_bytes: u64,
+}
+
+fn codex_config_dirs() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".codex"))
+        })
+        .filter(|p| p.join("sessions").is_dir() || p.join("archived_sessions").is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+fn agy_base_dir() -> Option<PathBuf> {
+    let dir = dirs::home_dir()?.join(".gemini").join("antigravity-cli");
+    if dir.join("brain").is_dir() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn omp_session_roots() -> Vec<(String, PathBuf)> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    let default_sessions = home.join(".omp").join("agent").join("sessions");
+    if default_sessions.is_dir() {
+        roots.push((".omp".to_string(), default_sessions));
+    }
+    let profiles_dir = home.join(".omp").join("profiles");
+    if let Ok(entries) = fs::read_dir(&profiles_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path().join("agent").join("sessions");
+            if p.is_dir() {
+                let name = format!(
+                    ".omp/profiles/{}",
+                    entry.file_name().to_string_lossy()
+                );
+                roots.push((name, p));
+            }
+        }
+    }
+    roots.sort_by(|a, b| a.0.cmp(&b.0));
+    roots
+}
+
+fn walk_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            walk_jsonl(&path, out);
+        } else if ft.is_file()
+            && path.extension().is_some_and(|e| e == "jsonl")
+            && !path.to_string_lossy().contains(".deleted.")
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn discover_files(
+    harnesses: &HashSet<Harness>,
+    since_cutoff: Option<SystemTime>,
+) -> (Vec<DiscoveredFile>, Vec<PathBuf>, Option<PathBuf>) {
+    let mut found = Vec::new();
+    let claude_dirs = if harnesses.contains(&Harness::Claude) {
+        claude_config_dirs()
+    } else {
+        Vec::new()
+    };
+
+    if harnesses.contains(&Harness::Claude) {
+        for cfg in &claude_dirs {
+            let profile = cfg
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".claude".to_string());
+            let mut paths = Vec::new();
+            walk_jsonl(&cfg.join("projects"), &mut paths);
+            for path in paths {
+                found.push(DiscoveredFile {
+                    harness: Harness::Claude,
+                    profile: profile.clone(),
+                    config_dir: cfg.clone(),
+                    native_hint: String::new(),
+                    path,
+                });
+            }
+        }
+    }
+
+    if harnesses.contains(&Harness::Codex) {
+        for cfg in codex_config_dirs() {
+            let profile = cfg
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".codex".to_string());
+            let mut paths = Vec::new();
+            walk_jsonl(&cfg.join("sessions"), &mut paths);
+            walk_jsonl(&cfg.join("archived_sessions"), &mut paths);
+            for path in paths {
+                found.push(DiscoveredFile {
+                    harness: Harness::Codex,
+                    profile: profile.clone(),
+                    config_dir: cfg.clone(),
+                    native_hint: String::new(),
+                    path,
+                });
+            }
+        }
+    }
+
+    let agy_dir = if harnesses.contains(&Harness::Agy) {
+        agy_base_dir()
+    } else {
+        None
+    };
+
+    if let Some(ref base) = agy_dir {
+        let brain = base.join("brain");
+        if let Ok(entries) = fs::read_dir(&brain) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() || ft.is_symlink() {
+                    continue;
+                }
+                let conv_id = entry.file_name().to_string_lossy().into_owned();
+                let logs = entry.path().join(".system_generated").join("logs");
+                let full = logs.join("transcript_full.jsonl");
+                let compact = logs.join("transcript.jsonl");
+                let target = if full.is_file() {
+                    full
+                } else if compact.is_file() {
+                    compact
+                } else {
+                    continue;
+                };
+                found.push(DiscoveredFile {
+                    harness: Harness::Agy,
+                    profile: "antigravity-cli".to_string(),
+                    config_dir: base.clone(),
+                    native_hint: conv_id,
+                    path: target,
+                });
+            }
+        }
+    }
+
+    if harnesses.contains(&Harness::Omp) {
+        for (profile, sessions_dir) in omp_session_roots() {
+            let mut paths = Vec::new();
+            walk_jsonl(&sessions_dir, &mut paths);
+            for path in paths {
+                found.push(DiscoveredFile {
+                    harness: Harness::Omp,
+                    profile: profile.clone(),
+                    config_dir: sessions_dir.clone(),
+                    native_hint: String::new(),
+                    path,
+                });
+            }
+        }
+    }
+
+    if let Some(cutoff) = since_cutoff {
+        found.retain(|item| {
+            fs::metadata(&item.path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mt| mt >= cutoff)
+        });
+    }
+
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    (found, claude_dirs, agy_dir)
+}
+
+fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>, Option<PathBuf>), String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read --file-list {}: {e}", path.display()))?;
+    let mut found = Vec::new();
+    let mut claude_dirs = HashSet::new();
+    let mut agy_dir: Option<PathBuf> = None;
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 3 {
+            return Err(format!(
+                "Invalid line {} in --file-list (expected <harness>\\t<profile>\\t<path>)",
+                idx + 1
+            ));
+        }
+        let harness = Harness::from_str_opt(cols[0])
+            .ok_or_else(|| format!("Unknown harness '{}' at line {}", cols[0], idx + 1))?;
+        let profile = cols[1].to_string();
+        let file_path = PathBuf::from(cols[2]);
+
+        let (config_dir, native_hint) = match harness {
+            Harness::Claude => {
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                let cfg = home.join(&profile);
+                claude_dirs.insert(cfg.clone());
+                (cfg, String::new())
+            }
+            Harness::Codex => {
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                (home.join(&profile), String::new())
+            }
+            Harness::Omp => {
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                (home.join(&profile), String::new())
+            }
+            Harness::Agy => {
+                // .../<agy_dir>/brain/<conv_id>/.system_generated/logs/transcript_full.jsonl
+                let conv_id = file_path
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let base = file_path
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+                    .or_else(agy_base_dir)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                if agy_dir.is_none() {
+                    agy_dir = Some(base.clone());
+                }
+                (base, conv_id)
+            }
+        };
+
+        found.push(DiscoveredFile {
+            harness,
+            profile,
+            config_dir,
+            native_hint,
+            path: file_path,
+        });
+    }
+
+    Ok((found, claude_dirs.into_iter().collect(), agy_dir))
+}
+
+fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, String> {
+    let mut map = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_path, file_size, mtime_ns, byte_offset, last_seq
+             FROM sync_watermarks",
+        )
+        .map_err(|e| format!("Failed to read sync_watermarks: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Watermark {
+                    file_size: r.get::<_, i64>(1)? as u64,
+                    mtime_ns: r.get(2)?,
+                    byte_offset: r.get::<_, i64>(3)? as u64,
+                    last_seq: r.get(4)?,
+                },
+            ))
+        })
+        .map_err(|e| format!("Failed to query sync_watermarks: {e}"))?;
+    for row in rows.flatten() {
+        map.insert(row.0, row.1);
+    }
+    Ok(map)
+}
+
+fn commit_chunk(
+    conn: &mut Connection,
+    patches: &[SessionPatch],
+    had_watermark: &HashSet<String>,
+    fts_mode: FtsMode,
+) -> Result<usize, String> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+
+    let mut turns_added = 0usize;
+
+    {
+        let mut upsert_session = tx
+            .prepare_cached(
+                "INSERT INTO sessions (
+                    session_id, harness, profile, project_path, git_branch, title,
+                    started_at, updated_at, turn_count, is_subagent, parent_session_id,
+                    preview, source_path, resume_cmd
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    project_path = CASE
+                        WHEN sessions.project_path IN ('', 'unknown') AND excluded.project_path NOT IN ('', 'unknown')
+                        THEN excluded.project_path
+                        ELSE sessions.project_path
+                    END,
+                    git_branch = CASE
+                        WHEN excluded.git_branch != '' THEN excluded.git_branch
+                        ELSE sessions.git_branch
+                    END,
+                    title = CASE
+                        WHEN excluded.title != '' THEN excluded.title
+                        ELSE sessions.title
+                    END,
+                    updated_at = CASE
+                        WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at
+                        ELSE sessions.updated_at
+                    END,
+                    preview = CASE
+                        WHEN sessions.preview = '' AND excluded.preview != '' THEN excluded.preview
+                        ELSE sessions.preview
+                    END,
+                    resume_cmd = CASE
+                        WHEN sessions.resume_cmd = '' AND excluded.resume_cmd != '' THEN excluded.resume_cmd
+                        ELSE sessions.resume_cmd
+                    END,
+                    turn_count = (SELECT COUNT(*) FROM turns WHERE turns.session_id = excluded.session_id)",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut insert_turn = tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO turns (
+                    session_id, seq, timestamp, role, tool_name, content, truncated
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut insert_fts_single = if matches!(fts_mode, FtsMode::Flat | FtsMode::Prose) {
+            Some(
+                tx.prepare_cached("INSERT INTO turns_fts(rowid, content) VALUES (?1, ?2)")
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+
+        let mut insert_fts_weighted = if fts_mode == FtsMode::Weighted {
+            Some(
+                tx.prepare_cached(
+                    "INSERT INTO turns_fts(rowid, prose, tool, thinking) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+
+        let mut upsert_wm = tx
+            .prepare_cached(
+                "INSERT INTO sync_watermarks (
+                    source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(source_path) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    file_size = excluded.file_size,
+                    mtime_ns = excluded.mtime_ns,
+                    byte_offset = excluded.byte_offset,
+                    last_seq = excluded.last_seq",
+            )
+            .map_err(|e| e.to_string())?;
+
+        for p in patches {
+            // If this file previously had a watermark and is being full-replaced (file shrank/rewritten),
+            // cleanly remove its old FTS + turn rows first.
+            if p.full_replace && had_watermark.contains(&p.source_path) {
+                delete_session_turns(&tx, &p.session_id, fts_mode)?;
+            }
+
+            if !p.turns.is_empty() {
+                for t in &p.turns {
+                    let changes = insert_turn
+                        .execute(params![
+                            p.session_id,
+                            t.seq,
+                            t.timestamp,
+                            t.role,
+                            t.tool_name,
+                            t.content,
+                            if t.truncated { 1i64 } else { 0i64 },
+                        ])
+                        .map_err(|e| format!("insert turn {}: {e}", p.session_id))?;
+
+                    if changes > 0 {
+                        let rowid = tx.last_insert_rowid();
+                        turns_added += 1;
+                        match fts_mode {
+                            FtsMode::Flat => {
+                                if t.role != "system"
+                                    && let Some(ref mut stmt) = insert_fts_single
+                                {
+                                    stmt.execute(params![rowid, t.content])
+                                        .map_err(|e| format!("insert fts flat: {e}"))?;
+                                }
+                            }
+                            FtsMode::Prose => {
+                                if matches!(t.role.as_str(), "user" | "assistant" | "tool_use")
+                                    && let Some(ref mut stmt) = insert_fts_single
+                                {
+                                    stmt.execute(params![rowid, t.content])
+                                        .map_err(|e| format!("insert fts prose: {e}"))?;
+                                }
+                            }
+                            FtsMode::Weighted => {
+                                if t.role != "system"
+                                    && let Some(ref mut stmt) = insert_fts_weighted
+                                {
+                                    let (prose, tool, thinking) = match t.role.as_str() {
+                                        "user" | "assistant" => (t.content.as_str(), "", ""),
+                                        "tool_use" | "tool_result" => ("", t.content.as_str(), ""),
+                                        "thinking" => ("", "", t.content.as_str()),
+                                        _ => ("", "", ""),
+                                    };
+                                    stmt.execute(params![rowid, prose, tool, thinking])
+                                        .map_err(|e| format!("insert fts weighted: {e}"))?;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                upsert_session
+                    .execute(params![
+                        p.session_id,
+                        p.harness.as_str(),
+                        p.profile,
+                        p.project_path.as_deref().unwrap_or("unknown"),
+                        p.git_branch.as_deref().unwrap_or(""),
+                        p.title.as_deref().unwrap_or(""),
+                        p.started_at.as_deref().unwrap_or(""),
+                        p.updated_at.as_deref().unwrap_or(""),
+                        p.turns.len() as i64,
+                        if p.is_subagent { 1i64 } else { 0i64 },
+                        p.parent_session_id,
+                        p.preview.as_deref().unwrap_or(""),
+                        p.source_path,
+                        p.resume_cmd.as_deref().unwrap_or(""),
+                    ])
+                    .map_err(|e| format!("upsert session {}: {e}", p.session_id))?;
+            }
+
+            upsert_wm
+                .execute(params![
+                    p.source_path,
+                    p.harness.as_str(),
+                    p.session_id,
+                    p.file_size as i64,
+                    p.mtime_ns,
+                    p.new_byte_offset as i64,
+                    p.last_seq,
+                ])
+                .map_err(|e| format!("upsert watermark {}: {e}", p.source_path))?;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit transaction: {e}"))?;
+    Ok(turns_added)
+}
+
+pub fn run_sync(args: SyncArgs) -> Result<(), String> {
+    let start = Instant::now();
+    let db_path = args.db.unwrap_or_else(default_db_path);
+    let mut conn = open_write(&db_path, args.fts_mode, args.tool_result_cap, args.rebuild)?;
+    let watermarks = load_watermarks(&conn)?;
+
+    let harnesses: HashSet<Harness> = if args.harness.is_empty() {
+        [Harness::Claude, Harness::Codex, Harness::Agy, Harness::Omp]
+            .into_iter()
+            .collect()
+    } else {
+        args.harness.iter().copied().collect()
+    };
+
+    let since_cutoff = args
+        .since_days
+        .map(|d| SystemTime::now() - Duration::from_secs(d * 86_400));
+
+    let (discovered, claude_dirs, agy_dir) = if let Some(ref fl) = args.file_list {
+        load_file_list(fl)?
+    } else {
+        discover_files(&harnesses, since_cutoff)
+    };
+
+    let files_discovered = discovered.len();
+
+    // Filter out files whose (file_size, mtime_ns) match their recorded watermark
+    let dirty: Vec<(&DiscoveredFile, Option<&Watermark>)> = discovered
+        .par_iter()
+        .filter_map(|item| {
+            let meta = fs::metadata(&item.path).ok()?;
+            let size = meta.len();
+            let mtime_ns = mtime_to_ns(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+            let key = item.path.to_string_lossy();
+            if let Some(wm) = watermarks.get(key.as_ref()) {
+                if wm.file_size == size && wm.mtime_ns == mtime_ns {
+                    return None;
+                }
+                return Some((item, Some(wm)));
+            }
+            Some((item, None))
+        })
+        .collect();
+
+    let files_skipped_unchanged = files_discovered - dirty.len();
+
+    // Only load auxiliary metadata maps if there are dirty files for those harnesses
+    let has_dirty_claude = dirty.iter().any(|(d, _)| d.harness == Harness::Claude);
+    let has_dirty_agy = dirty.iter().any(|(d, _)| d.harness == Harness::Agy);
+
+    let claude_index_meta: HashMap<String, ClaudeIndexMeta> = if has_dirty_claude {
+        load_claude_index_meta(&claude_dirs)
+    } else {
+        HashMap::new()
+    };
+    let agy_summaries: HashMap<String, AgySummary> = if has_dirty_agy {
+        agy_dir
+            .as_deref()
+            .map(load_agy_summaries)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut files_synced = 0usize;
+    let mut files_errored = 0usize;
+    let mut turns_added = 0usize;
+
+    const CHUNK_SIZE: usize = 256;
+    for chunk in dirty.chunks(CHUNK_SIZE) {
+        let parsed: Vec<Result<SessionPatch, String>> = chunk
+            .par_iter()
+            .map(|(item, wm)| {
+                let (offset, next_seq) = wm
+                    .map(|w| (w.byte_offset, w.last_seq + 1))
+                    .unwrap_or((0, 0));
+                match item.harness {
+                    Harness::Claude => parse_claude_file(
+                        &item.path,
+                        &item.profile,
+                        &item.config_dir,
+                        offset,
+                        next_seq,
+                        args.tool_result_cap,
+                        &claude_index_meta,
+                    ),
+                    Harness::Codex => parse_codex_file(
+                        &item.path,
+                        &item.profile,
+                        offset,
+                        next_seq,
+                        args.tool_result_cap,
+                    ),
+                    Harness::Agy => parse_agy_file(
+                        &item.path,
+                        &item.native_hint,
+                        offset,
+                        next_seq,
+                        args.tool_result_cap,
+                        &agy_summaries,
+                    ),
+                    Harness::Omp => parse_omp_file(
+                        &item.path,
+                        &item.profile,
+                        offset,
+                        next_seq,
+                        args.tool_result_cap,
+                    ),
+                }
+            })
+            .collect();
+
+        let mut ok_patches = Vec::with_capacity(parsed.len());
+        let mut had_wm = HashSet::new();
+        for (idx, res) in parsed.into_iter().enumerate() {
+            match res {
+                Ok(p) => {
+                    if chunk[idx].1.is_some() {
+                        had_wm.insert(p.source_path.clone());
+                    }
+                    ok_patches.push(p);
+                }
+                Err(e) => {
+                    files_errored += 1;
+                    eprintln!("WARN: {e}");
+                }
+            }
+        }
+
+        if !ok_patches.is_empty() {
+            turns_added += commit_chunk(&mut conn, &ok_patches, &had_wm, args.fts_mode)?;
+            files_synced += ok_patches.len();
+        }
+    }
+
+    // Checkpoint WAL so DB size reflects persisted state cleanly
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let db_size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    let elapsed_ms = start.elapsed().as_millis();
+
+    let summary = SyncSummary {
+        db_path: db_path.display().to_string(),
+        fts_mode: args.fts_mode.as_str().to_string(),
+        tool_result_cap: args.tool_result_cap,
+        files_discovered,
+        files_skipped_unchanged,
+        files_synced,
+        files_errored,
+        turns_added,
+        elapsed_ms,
+        db_size_bytes,
+    };
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Synced {} files ({} unchanged, {} errors, +{} turns) in {:.2}s -> {} ({:.1} MB, fts_mode={}, cap={})",
+            summary.files_synced,
+            summary.files_skipped_unchanged,
+            summary.files_errored,
+            summary.turns_added,
+            summary.elapsed_ms as f64 / 1000.0,
+            summary.db_path,
+            summary.db_size_bytes as f64 / (1024.0 * 1024.0),
+            summary.fts_mode,
+            summary.tool_result_cap
+        );
+    }
+
+    Ok(())
+}

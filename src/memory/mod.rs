@@ -1,0 +1,307 @@
+pub mod db;
+pub mod parsers;
+pub mod sync;
+
+use std::path::PathBuf;
+
+use clap::{Args, Subcommand, ValueEnum};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Harness {
+    Claude,
+    Codex,
+    Agy,
+    Omp,
+}
+
+impl Harness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+            Harness::Agy => "agy",
+            Harness::Omp => "omp",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "claude" => Some(Harness::Claude),
+            "codex" => Some(Harness::Codex),
+            "agy" => Some(Harness::Agy),
+            "omp" => Some(Harness::Omp),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FtsMode {
+    /// Single unweighted turns_fts(content) column over all non-system turns
+    Flat,
+    /// Single turns_fts(content) column indexing only user, assistant, and tool_use turns
+    Prose,
+    /// Multi-column external-content FTS5 view (prose, tool, thinking) with weighted bm25()
+    Weighted,
+}
+
+impl FtsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FtsMode::Flat => "flat",
+            FtsMode::Prose => "prose",
+            FtsMode::Weighted => "weighted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "flat" => Some(FtsMode::Flat),
+            "prose" => Some(FtsMode::Prose),
+            "weighted" => Some(FtsMode::Weighted),
+            _ => None,
+        }
+    }
+}
+
+pub fn default_db_path() -> PathBuf {
+    dirs::cache_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
+        .expect("Cannot determine cache/home directory")
+        .join("search-sessions")
+        .join("sessions.sqlite")
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MemoryCommand {
+    /// Incrementally sync Claude Code, OMP, Codex, and agy sessions into the SQLite FTS5 index
+    Sync(SyncArgs),
+    /// List indexed sessions (mirrors Hatchery sessions_list)
+    List(ListArgs),
+    /// Full-text search across indexed sessions using SQLite FTS5 (mirrors Hatchery sessions_search)
+    Fts(FtsArgs),
+    /// Read a verbatim turn window from a session (mirrors Hatchery sessions_read)
+    Read(ReadArgs),
+    /// Run a read-only SQLite SELECT/WITH query over sessions and turns (mirrors Hatchery sessions_query)
+    Sql(SqlArgs),
+    /// Show index statistics (counts, sizes, FTS mode)
+    Stats(StatsArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct SyncArgs {
+    /// SQLite database path (default: ~/.cache/search-sessions/sessions.sqlite)
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Limit sync to specific harness(es) (default: claude, omp, codex, agy)
+    #[arg(long, value_enum)]
+    pub harness: Vec<Harness>,
+
+    /// FTS5 indexing layout
+    #[arg(long, value_enum, default_value_t = FtsMode::Weighted)]
+    pub fts_mode: FtsMode,
+
+    /// Maximum bytes stored per tool_result turn (0 = unlimited)
+    #[arg(long, default_value_t = 16384)]
+    pub tool_result_cap: usize,
+
+    /// Only discover session files modified within the last N days
+    #[arg(long)]
+    pub since_days: Option<u64>,
+
+    /// Read explicit TSV file list (<harness>\t<profile>\t<path>) instead of auto-discovery
+    #[arg(long)]
+    pub file_list: Option<PathBuf>,
+
+    /// Drop and rebuild the SQLite database from scratch
+    #[arg(long)]
+    pub rebuild: bool,
+
+    /// Output JSON summary
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ListArgs {
+    /// SQLite database path
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Filter by harness
+    #[arg(long, value_enum)]
+    pub harness: Option<Harness>,
+
+    /// Filter to sessions whose project_path contains this substring
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// Filter sessions updated on/after this date (e.g. "today", "7 days ago", "2026-11-01")
+    #[arg(long)]
+    pub since: Option<String>,
+
+    /// Filter sessions updated before this date
+    #[arg(long)]
+    pub until: Option<String>,
+
+    /// Shorthand for a single day
+    #[arg(long)]
+    pub date: Option<String>,
+
+    /// Include subagent sessions in list output
+    #[arg(long)]
+    pub include_subagents: bool,
+
+    /// Pagination offset
+    #[arg(long, default_value_t = 0)]
+    pub cursor: usize,
+
+    /// Maximum sessions to return
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct FtsArgs {
+    /// SQLite FTS5 MATCH query (supports phrases, AND, OR, NOT, prefix*, and prose:/tool:/thinking: in weighted mode)
+    #[arg(required = true)]
+    pub query: Vec<String>,
+
+    /// SQLite database path
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Filter by harness
+    #[arg(long, value_enum)]
+    pub harness: Option<Harness>,
+
+    /// Filter by project_path substring
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// Filter by turn role (user, assistant, tool_use, tool_result, thinking, system)
+    #[arg(long)]
+    pub role: Option<String>,
+
+    /// Restrict search to specific session ID(s)
+    #[arg(long)]
+    pub session: Vec<String>,
+
+    /// Filter turns/sessions on/after this date
+    #[arg(long)]
+    pub since: Option<String>,
+
+    /// Filter turns/sessions before this date
+    #[arg(long)]
+    pub until: Option<String>,
+
+    /// Shorthand for a single day
+    #[arg(long)]
+    pub date: Option<String>,
+
+    /// Exclude subagent sessions
+    #[arg(long)]
+    pub no_subagents: bool,
+
+    /// Optional BM25 column weights for weighted mode: prose,tool,thinking (default: 10.0,2.0,1.0)
+    #[arg(long)]
+    pub weights: Option<String>,
+
+    /// Maximum hits to return
+    #[arg(long, default_value_t = 25)]
+    pub limit: usize,
+
+    /// Maximum tokens per FTS5 snippet
+    #[arg(long, default_value_t = 32)]
+    pub snippet_tokens: usize,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ReadArgs {
+    /// Session ID (full "<harness>:<id>" or bare native ID / unique prefix)
+    pub session_id: String,
+
+    /// SQLite database path
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Starting 0-based turn sequence number (inclusive)
+    #[arg(long, default_value_t = 0)]
+    pub from_seq: i64,
+
+    /// Ending 0-based turn sequence number (inclusive)
+    #[arg(long)]
+    pub to_seq: Option<i64>,
+
+    /// Filter to specific turn role
+    #[arg(long)]
+    pub role: Option<String>,
+
+    /// Maximum turns to return
+    #[arg(long, default_value_t = 60)]
+    pub limit: usize,
+
+    /// Total character budget across returned turns
+    #[arg(long, default_value_t = 32768)]
+    pub max_chars: usize,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SqlArgs {
+    /// Read-only SELECT or WITH SQLite query against sessions, turns, and turns_fts
+    pub sql: String,
+
+    /// SQLite database path
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Maximum rows to return
+    #[arg(long, default_value_t = 100)]
+    pub limit: usize,
+
+    /// Maximum serialized characters to return
+    #[arg(long, default_value_t = 32768)]
+    pub max_chars: usize,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct StatsArgs {
+    /// SQLite database path
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub fn dispatch(cmd: MemoryCommand) -> Result<(), String> {
+    match cmd {
+        MemoryCommand::Sync(args) => sync::run_sync(args),
+        MemoryCommand::List(args) => db::run_list(args),
+        MemoryCommand::Fts(args) => db::run_fts(args),
+        MemoryCommand::Read(args) => db::run_read(args),
+        MemoryCommand::Sql(args) => db::run_sql(args),
+        MemoryCommand::Stats(args) => db::run_stats(args),
+    }
+}
