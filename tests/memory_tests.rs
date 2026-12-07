@@ -741,12 +741,28 @@ fn write_agy_profile(home: &std::path::Path, base_rel: &str, conv: &str, workspa
     .unwrap();
 }
 
+fn agy_rows(db: &std::path::Path) -> Vec<(String, String, String, String)> {
+    let conn = Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT session_id, profile, project_path, resume_cmd FROM sessions ORDER BY session_id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn row(id: &str, profile: &str, project: &str, resume: &str) -> (String, String, String, String) {
+    (id.to_string(), profile.to_string(), project.to_string(), resume.to_string())
+}
+
 #[test]
 fn test_discovers_isolated_agy_profile_homes() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
-    write_agy_profile(home, ".gemini/antigravity-cli", "agy-main-1", "/Users/test/main", "main_profile_needle");
-    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "agy-sig-1", "/Users/test/kevin", "sigint_profile_needle");
+    write_agy_profile(home, ".gemini/antigravity-cli", "conv-1", "/Users/test/main", "main_profile_needle");
+    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-1", "/Users/test/kevin", "sigint_profile_needle");
+    write_agy_profile(home, ".agy-$(touch pwned)/.gemini/antigravity-cli", "conv-2", "/Users/test/evil", "evil_profile_needle");
     let db = home.join("idx.sqlite");
 
     let out = Command::new(bin())
@@ -756,39 +772,44 @@ fn test_discovers_isolated_agy_profile_homes() {
         .unwrap();
     assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
 
-    let conn = Connection::open(&db).unwrap();
-    let mut stmt = conn
-        .prepare("SELECT session_id, profile, project_path, resume_cmd FROM sessions ORDER BY session_id")
-        .unwrap();
-    let rows: Vec<(String, String, String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
     assert_eq!(
-        rows,
+        agy_rows(&db),
         vec![
-            (
-                "agy:agy-main-1".to_string(),
-                "antigravity-cli".to_string(),
-                "/Users/test/main".to_string(),
-                "cd /Users/test/main && agy --conversation agy-main-1".to_string(),
-            ),
-            (
-                "agy:agy-sig-1".to_string(),
-                ".agy-sigint".to_string(),
-                "/Users/test/kevin".to_string(),
-                "cd /Users/test/kevin && agy-sigint --conversation agy-sig-1".to_string(),
-            ),
+            row("agy:conv-1", "antigravity-cli", "/Users/test/main", "cd /Users/test/main && agy --conversation conv-1"),
+            row("agy:sigint:conv-1", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-1"),
         ]
     );
 
-    let hit = Command::new(bin())
+    for (needle, hits) in [("sigint_profile_needle", 1), ("main_profile_needle", 1), ("evil_profile_needle", 0)] {
+        let out = Command::new(bin())
+            .env("HOME", home)
+            .args(["fts", "--db", db.to_str().unwrap(), "--no-sync", "--json", needle])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "fts failed: {}", String::from_utf8_lossy(&out.stderr));
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["hits"].as_array().unwrap().len(), hits, "{needle}");
+    }
+}
+
+#[test]
+fn test_file_list_agy_profile_without_dot_uses_its_launcher() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-9", "/Users/test/kevin", "listed_needle");
+    let transcript = home.join(".agy-sigint/.gemini/antigravity-cli/brain/conv-9/.system_generated/logs/transcript_full.jsonl");
+    let list = home.join("files.tsv");
+    fs::write(&list, format!("agy\tagy-sigint\t{}\n", transcript.display())).unwrap();
+    let db = home.join("idx.sqlite");
+
+    let out = Command::new(bin())
         .env("HOME", home)
-        .args(["fts", "--db", db.to_str().unwrap(), "--no-sync", "--json", "sigint_profile_needle"])
+        .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
-    assert!(hit.status.success(), "fts failed: {}", String::from_utf8_lossy(&hit.stderr));
-    let hj: Value = serde_json::from_slice(&hit.stdout).unwrap();
-    assert_eq!(hj["hits"].as_array().unwrap().len(), 1);
+    assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        agy_rows(&db),
+        vec![row("agy:sigint:conv-9", "agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-9")]
+    );
 }

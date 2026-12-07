@@ -11,7 +11,7 @@ use crate::claude_config_dirs;
 
 use super::db::{delete_session_turns, open_write};
 use super::parsers::{
-    AgySummary, ClaudeIndexMeta, SessionPatch, classify_skip_reason, load_agy_summaries,
+    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, classify_skip_reason, load_agy_summaries,
     load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file, parse_codex_file,
     parse_omp_file,
 };
@@ -83,7 +83,8 @@ fn agy_base_dirs() -> Vec<(String, PathBuf)> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with(".agy-")
+            agy_isolated_launcher(&name)
+                .is_some()
                 .then(|| (name, e.path().join(".gemini").join("antigravity-cli")))
         })
         .collect();
@@ -386,6 +387,7 @@ fn commit_chunk(
                     preview, source_path, resume_cmd
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(session_id) DO UPDATE SET
+                    profile = excluded.profile,
                     project_path = CASE
                         WHEN sessions.project_path IN ('', 'unknown') AND excluded.project_path NOT IN ('', 'unknown')
                         THEN excluded.project_path
@@ -408,6 +410,7 @@ fn commit_chunk(
                         ELSE sessions.preview
                     END,
                     resume_cmd = CASE
+                        WHEN excluded.resume_cmd != '' AND excluded.profile != sessions.profile THEN excluded.resume_cmd
                         WHEN sessions.resume_cmd = '' AND excluded.resume_cmd != '' THEN excluded.resume_cmd
                         ELSE sessions.resume_cmd
                     END,

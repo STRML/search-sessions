@@ -1382,9 +1382,25 @@ pub fn parse_codex_file(
 
 // ─── Agy (Antigravity) Parser ───────────────────────────────────────
 
-/// `~/.agy-sigint` sessions resume through the `agy-sigint` launcher; the default profile through `agy`.
-fn agy_launcher(profile: &str) -> &str {
-    profile.strip_prefix('.').unwrap_or("agy")
+/// The launcher of an isolated agy profile (`.agy-sigint` or `agy-sigint` -> `agy-sigint`), or None for
+/// the default profile. Only `agy-[A-Za-z0-9_-]+` qualifies, since the name ends up in a shell command.
+pub fn agy_isolated_launcher(profile: &str) -> Option<&str> {
+    let name = profile.strip_prefix('.').unwrap_or(profile);
+    let suffix = name.strip_prefix("agy-")?;
+    let safe = !suffix.is_empty()
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    safe.then_some(name)
+}
+
+/// Default-profile sessions keep `agy:<id>`; isolated profiles get `agy:<name>:<id>` so the same
+/// conversation id in two profiles stays two sessions.
+fn agy_session_id(profile: &str, conv_id: &str) -> String {
+    match agy_isolated_launcher(profile).and_then(|l| l.strip_prefix("agy-")) {
+        Some(name) => format!("agy:{name}:{conv_id}"),
+        None => format!("agy:{conv_id}"),
+    }
 }
 
 pub fn parse_agy_file(
@@ -1424,7 +1440,7 @@ pub fn parse_agy_file(
     let parent_session_id = summary
         .map(|s| s.parent_conversation_id.as_str())
         .filter(|s| !s.is_empty())
-        .map(|p| format!("agy:{p}"));
+        .map(|p| agy_session_id(profile, p));
     let is_subagent = parent_session_id.is_some();
 
     let mut started_at: Option<String> = None;
@@ -1620,7 +1636,7 @@ pub fn parse_agy_file(
         }
     }
 
-    let launcher = agy_launcher(profile);
+    let launcher = agy_isolated_launcher(profile).unwrap_or("agy");
     let proj_for_resume = project_path.as_deref().unwrap_or("");
     let resume = if !proj_for_resume.is_empty() {
         Some(format!(
@@ -1637,7 +1653,7 @@ pub fn parse_agy_file(
         .filter(|s| !s.is_empty());
 
     Ok(SessionPatch {
-        session_id: format!("agy:{conv_id}"),
+        session_id: agy_session_id(profile, conv_id),
         harness: Harness::Agy,
         profile: profile.to_string(),
         project_path: project_path.or_else(|| {
