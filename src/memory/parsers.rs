@@ -1197,10 +1197,11 @@ pub fn parse_codex_file(
                 {
                     is_subagent = true;
                 }
-                if let Some(id) = p
-                    .get("id")
-                    .or_else(|| p.get("session_id"))
-                    .and_then(|v| v.as_str())
+                if full_replace
+                    && let Some(id) = p
+                        .get("id")
+                        .or_else(|| p.get("session_id"))
+                        .and_then(|v| v.as_str())
                     && !id.is_empty()
                 {
                     native_id = id.to_string();
@@ -1961,7 +1962,8 @@ pub fn parse_omp_file(
 
         match rec_type {
             "session" => {
-                if let Some(id) = record.get("id").and_then(|v| v.as_str())
+                if full_replace
+                    && let Some(id) = record.get("id").and_then(|v| v.as_str())
                     && !id.is_empty()
                 {
                     native_id = id.to_string();

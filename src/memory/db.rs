@@ -1623,7 +1623,9 @@ pub fn run_prune(args: PruneArgs) -> Result<(), String> {
             tx.execute("DELETE FROM sessions WHERE session_id = ?1", [sid])
                 .map_err(|e| format!("Failed to delete session {sid}: {e}"))?;
             tx.execute(
-                "UPDATE sync_watermarks SET skipped = 1, skip_reason = ?1, byte_offset = file_size, last_seq = -1 WHERE session_id = ?2",
+                "UPDATE sync_watermarks
+                 SET skipped = 1, skip_reason = ?1, byte_offset = file_size, last_seq = -1, needs_full_replace = 0
+                 WHERE session_id = ?2",
                 params![reason, sid],
             )
             .map_err(|e| format!("Failed to update watermark for {sid}: {e}"))?;

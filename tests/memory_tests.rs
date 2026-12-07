@@ -2363,4 +2363,123 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
     assert_eq!(sessions_matching(&db, "tail_recovered_9107"), vec!["agy:agy-tail-1"]);
     assert!(sessions_matching(&db, "tail_original_9102").is_empty());
     assert_fts_integrity(&db);
+
+    // R5 P0 #1: Skipped guardian file G rewritten shorter as VALID non-guardian targeting existing
+    // active session B must be refused (never merge G's turns into B).
+    fs::write(
+        &file_g,
+        concat!(
+            "{\"timestamp\":\"2026-11-22T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-b\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-22T10:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hijack_seq0_9201\"}]}}\n",
+            "{\"timestamp\":\"2026-11-22T10:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hijack_seq1_9202\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let j3 = run_sync();
+    assert_eq!(j3["files_errored"], 1, "valid replacement targeting another active session must be refused");
+    assert_eq!(turn_count_for(&db, "codex:sess-b"), 1);
+    assert!(sessions_matching(&db, "hijack_seq1_9202").is_empty());
+
+    // R5 P1 #3: Prune clears needs_full_replace = 0 so a pruned refused noise session is not resurrected.
+    let claude_dir = base.join(".claude/projects/-Users-test-prune");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let noise_file = claude_dir.join("sess-noise-9203.jsonl");
+    fs::write(
+        &noise_file,
+        format!(
+            "{{\"type\":\"user\",\"sessionId\":\"sess-noise-9203\",\"cwd\":\"/Users/test/prune\",\"timestamp\":\"2026-11-20T10:00:00Z\",\"message\":{{\"content\":\"normal_then_pruned_9203 {}\"}}}}\n",
+            "pad ".repeat(40)
+        ),
+    )
+    .unwrap();
+    let list_noise = base.join("files_noise.tsv");
+    fs::write(&list_noise, format!("claude\t.claude\t{}\n", noise_file.display())).unwrap();
+    let sync_noise = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_noise.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(sync_noise()["files_synced"], 1);
+    // Shrink malformed -> sets needs_full_replace = 1
+    fs::write(&noise_file, "{{{broken\n").unwrap();
+    assert_eq!(sync_noise()["files_errored"], 1);
+    // Mark preview as noise in sessions so prune prunes it, and repair file to larger valid content
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE sessions SET preview = 'Warmup' WHERE session_id = 'claude:sess-noise-9203'",
+            [],
+        )
+        .unwrap();
+    }
+    fs::write(
+        &noise_file,
+        format!(
+            "{{\"type\":\"user\",\"sessionId\":\"sess-noise-9203\",\"cwd\":\"/Users/test/prune\",\"timestamp\":\"2026-11-20T10:00:00Z\",\"message\":{{\"content\":\"resurrected_should_stay_skipped_9204 {}\"}}}}\n",
+            "pad ".repeat(80)
+        ),
+    )
+    .unwrap();
+    let prune_out = Command::new(bin())
+        .args(["prune", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(prune_out.status.success());
+    let j_after_prune = sync_noise();
+    assert_eq!(j_after_prune["files_skipped_noise"], 1);
+    assert!(sessions_matching(&db, "resurrected_should_stay_skipped_9204").is_empty());
+
+    // R5 P1 #4: Appending a session_meta with a different payload.id and cwd to a project-less
+    // Codex session must keep resume_cmd pointing at the original session id.
+    let codex_nocwd = d1.join("rollout-2026-11-21T14-00-00-orig-id-9205.jsonl");
+    fs::write(
+        &codex_nocwd,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T14:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"orig-id-9205\"}}\n",
+            "{\"timestamp\":\"2026-11-21T14:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"orig_nocwd_9205\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let list_nocwd = base.join("files_nocwd.tsv");
+    fs::write(&list_nocwd, format!("codex\t.codex\t{}\n", codex_nocwd.display())).unwrap();
+    let sync_nocwd = || -> Value {
+        let out = Command::new(bin())
+            .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list_nocwd.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(sync_nocwd()["files_synced"], 1);
+    {
+        let mut f = OpenOptions::new().append(true).open(&codex_nocwd).unwrap();
+        writeln!(
+            f,
+            "{{\"timestamp\":\"2026-11-21T14:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"wrong-appended-id\",\"cwd\":\"/Users/test/codexapp\"}}}}\n{{\"timestamp\":\"2026-11-21T14:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"appended_with_cwd_9205\"}}]}}}}"
+        )
+        .unwrap();
+    }
+    assert_eq!(sync_nocwd()["files_synced"], 1);
+    let resume_after: String = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT resume_cmd FROM sessions WHERE session_id = 'codex:orig-id-9205'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resume_after, "cd '/Users/test/codexapp' && codex resume 'orig-id-9205'");
+    assert_fts_integrity(&db);
 }
