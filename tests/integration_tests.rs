@@ -798,7 +798,7 @@ mod config_profiles {
             };
 
             assert!(
-                resume("alt-session").contains("CLAUDE_CONFIG_DIR=~/.claude-alt claude -r"),
+                resume("alt-session").contains("CLAUDE_CONFIG_DIR=~/'.claude-alt' claude -r"),
                 "got: {stdout}"
             );
             assert!(

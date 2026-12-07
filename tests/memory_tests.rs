@@ -776,8 +776,8 @@ fn test_discovers_isolated_agy_profile_homes() {
     assert_eq!(
         agy_rows(&db),
         vec![
-            row("agy:conv-1", "antigravity-cli", "/Users/test/main", "cd /Users/test/main && agy --conversation conv-1"),
-            row("agy:sigint:conv-1", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-1"),
+            row("agy:conv-1", "antigravity-cli", "/Users/test/main", "cd '/Users/test/main' && agy --conversation 'conv-1'"),
+            row("agy:sigint:conv-1", ".agy-sigint", "/Users/test/kevin", "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-1'"),
         ]
     );
 
@@ -837,7 +837,7 @@ fn test_indexed_agy_file_keeps_its_session_id() {
     sync_agy(home, &db);
     assert_eq!(
         agy_rows(&db),
-        vec![row("agy:conv-7", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-7")]
+        vec![row("agy:conv-7", ".agy-sigint", "/Users/test/kevin", "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-7'")]
     );
     assert_eq!(sessions_matching(&db, "first_needle"), vec!["agy:conv-7"]);
     assert_eq!(sessions_matching(&db, "appended_needle"), vec!["agy:conv-7"]);
@@ -872,7 +872,7 @@ fn test_file_list_label_cannot_override_agy_profile_from_path() {
     sync_agy(home, &db);
     assert_eq!(
         agy_rows(&db),
-        vec![row("agy:sigint:conv-8", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-8")]
+        vec![row("agy:sigint:conv-8", ".agy-sigint", "/Users/test/kevin", "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-8'")]
     );
 }
 
@@ -908,4 +908,461 @@ fn test_restricted_sync_leaves_freshness_stamp_alone() {
 
     sync(&[]);
     assert!(last_synced_at(&db).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_resume_cmd_shell_quoting_prevents_injection_and_preserves_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Use CARGO_TARGET_TMPDIR (under target/tmp) so paths are not skipped by is_temp_project_path (/tmp, /var/folders).
+    let tmp_base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(&tmp_base).unwrap();
+    let home_tmp = tempfile::tempdir_in(&tmp_base).unwrap();
+    let ext_tmp = tempfile::tempdir_in(&tmp_base).unwrap();
+    let home = home_tmp.path();
+    let ext = ext_tmp.path();
+
+    let sentinel = ext.join("sentinel_pwned");
+    let scratch_cwd = ext.join("scratch_cwd");
+    let bin_dir = ext.join("stub_bin");
+    let capture_file = ext.join("capture.bin");
+    fs::create_dir_all(&scratch_cwd).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Stub executables record canonical pwd, CLAUDE_CONFIG_DIR, and exact argv NUL-delimited.
+    let stub_script = "#!/bin/sh\nprintf '%s\\0' \"$(pwd -P)\" \"${CLAUDE_CONFIG_DIR-}\" \"$@\" > \"$CAPTURE_FILE\"\n";
+    for tool in ["claude", "codex", "agy", "agy-sigint", "omp"] {
+        let p = bin_dir.join(tool);
+        fs::write(&p, stub_script).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+    }
+
+    // Adversarial workspace directories (all valid POSIX directory names without '/').
+    let abs_dir = ext.join("o'reilly $(touch $SENTINEL) `touch $SENTINEL` ; touch $SENTINEL $HOME");
+    let home_sub_dir =
+        home.join("work/o'reilly $(touch $SENTINEL) `touch $SENTINEL` ; touch $SENTINEL $HOME");
+    let home_inject_dir =
+        home.join("proj $(touch $SENTINEL) `touch $SENTINEL` ; touch $SENTINEL $HOME");
+    let dash_parent = ext.join("dash_parent");
+    let dash_dir = dash_parent.join("-dash-proj");
+    for d in [&abs_dir, &home_sub_dir, &home_inject_dir, &dash_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // 1a. Claude default profile: ~/... shortened workspace + adversarial session id
+    let claude_id_1 = "claude-o'reilly $(touch $SENTINEL) ; touch $SENTINEL $HOME";
+    let claude_proj_1 = home.join(".claude/projects/-adv-proj-1");
+    fs::create_dir_all(&claude_proj_1).unwrap();
+    fs::write(
+        claude_proj_1.join(format!("{claude_id_1}.jsonl")),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": claude_id_1,
+                "cwd": home_sub_dir.to_str().unwrap(),
+                "timestamp": "2026-12-01T10:00:00Z",
+                "message": { "content": "adv claude default session" }
+            })
+        ),
+    )
+    .unwrap();
+
+    // 1b. Claude non-default profile with adversarial config dir name, workspace == $HOME (~)
+    let claude_alt_dir = home.join(".claude-o'reilly $(touch $SENTINEL)");
+    let claude_id_2 = "claude-alt $(touch $SENTINEL) `touch $SENTINEL`";
+    let claude_proj_2 = claude_alt_dir.join("projects/-adv-proj-2");
+    fs::create_dir_all(&claude_proj_2).unwrap();
+    fs::write(
+        claude_proj_2.join(format!("{claude_id_2}.jsonl")),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": claude_id_2,
+                "cwd": home.to_str().unwrap(),
+                "timestamp": "2026-12-01T10:01:00Z",
+                "message": { "content": "adv claude alt profile session" }
+            })
+        ),
+    )
+    .unwrap();
+
+    // 1c. Claude fallback folder starting with '-' (no cwd field in transcript)
+    let claude_id_3 = "claude-dash-1";
+    let claude_proj_3 = home.join(".claude/projects/-dash-proj");
+    fs::create_dir_all(&claude_proj_3).unwrap();
+    fs::write(
+        claude_proj_3.join(format!("{claude_id_3}.jsonl")),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": claude_id_3,
+                "timestamp": "2026-12-01T10:02:00Z",
+                "message": { "content": "adv claude dash fallback session" }
+            })
+        ),
+    )
+    .unwrap();
+
+    // 2a. Codex with absolute adversarial workspace + adversarial session id
+    let codex_id_1 = "codex-o'reilly $(touch $SENTINEL) `touch $SENTINEL` ; touch $SENTINEL $HOME";
+    let codex_dir = home.join(".codex/sessions/2026/12/01");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(
+        codex_dir.join("rollout-2026-12-01T10-00-00-adv1.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-01T10:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": codex_id_1,
+                    "cwd": abs_dir.to_str().unwrap(),
+                    "timestamp": "2026-12-01T10:00:00Z"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-01T10:00:01Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "adv codex session 1" }]
+                }
+            }),
+        ),
+    )
+    .unwrap();
+
+    // 2b. Codex without cwd + adversarial session id
+    let codex_id_2 = "codex-nocwd $(touch $SENTINEL) ; touch $SENTINEL";
+    fs::write(
+        codex_dir.join("rollout-2026-12-01T10-05-00-adv2.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-01T10:05:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": codex_id_2,
+                    "timestamp": "2026-12-01T10:05:00Z"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-01T10:05:01Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "adv codex session 2" }]
+                }
+            }),
+        ),
+    )
+    .unwrap();
+
+    // 3a. Agy default profile with ~/... adversarial workspace (no single quote -> executes injection if unquoted)
+    let agy_default_base = home.join(".gemini/antigravity-cli");
+    let agy_logs_1 = agy_default_base.join("brain/conv-adv_1/.system_generated/logs");
+    fs::create_dir_all(&agy_logs_1).unwrap();
+    fs::write(
+        agy_logs_1.join("transcript_full.jsonl"),
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\nadv agy default\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    let agy_conn_1 = Connection::open(agy_default_base.join("conversation_summaries.db")).unwrap();
+    agy_conn_1
+        .execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, agent_name TEXT, parent_conversation_id TEXT, last_modified_time TEXT)",
+            [],
+        )
+        .unwrap();
+    agy_conn_1
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'T', ?2, '', '', '2026-12-01 10:00:01+00:00')",
+            [
+                "conv-adv_1",
+                &serde_json::json!([format!("file://{}", home_inject_dir.to_str().unwrap())]).to_string(),
+            ],
+        )
+        .unwrap();
+
+    // 3b. Agy isolated profile with absolute adversarial workspace (with single quote + metachars)
+    let agy_sigint_base = home.join(".agy-sigint/.gemini/antigravity-cli");
+    let agy_logs_2 = agy_sigint_base.join("brain/conv-adv_2/.system_generated/logs");
+    fs::create_dir_all(&agy_logs_2).unwrap();
+    fs::write(
+        agy_logs_2.join("transcript_full.jsonl"),
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\nadv agy sigint\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    let agy_conn_2 = Connection::open(agy_sigint_base.join("conversation_summaries.db")).unwrap();
+    agy_conn_2
+        .execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, agent_name TEXT, parent_conversation_id TEXT, last_modified_time TEXT)",
+            [],
+        )
+        .unwrap();
+    agy_conn_2
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'T', ?2, '', '', '2026-12-01 10:00:01+00:00')",
+            [
+                "conv-adv_2",
+                &serde_json::json!([format!("file://{}", abs_dir.to_str().unwrap())]).to_string(),
+            ],
+        )
+        .unwrap();
+
+    // 3c. Agy default profile without workspace URI (tests `{launcher} --conversation <quoted>` branch)
+    let agy_logs_3 = agy_default_base.join("brain/conv-adv_nocwd/.system_generated/logs");
+    fs::create_dir_all(&agy_logs_3).unwrap();
+    fs::write(
+        agy_logs_3.join("transcript_full.jsonl"),
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:02:00Z\",\"content\":\"<USER_REQUEST>\\nadv agy nocwd\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+
+    // 4a. OMP with ~/... adversarial workspace + adversarial id
+    let omp_id_1 = "omp-o'reilly $(touch $SENTINEL) `touch $SENTINEL` ; touch $SENTINEL $HOME";
+    let omp_dir = home.join(".omp/agent/sessions/-adv-omp");
+    fs::create_dir_all(&omp_dir).unwrap();
+    fs::write(
+        omp_dir.join("2026-12-01T10-00-00-000Z_omp1.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": omp_id_1,
+                "timestamp": "2026-12-01T10:00:00Z",
+                "cwd": home_sub_dir.to_str().unwrap()
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-12-01T10:00:01Z",
+                "message": { "role": "user", "content": [{ "type": "text", "text": "adv omp session 1" }] }
+            }),
+        ),
+    )
+    .unwrap();
+
+    // 4b. OMP without cwd + adversarial id
+    let omp_id_2 = "omp-nocwd $(touch $SENTINEL) ; touch $SENTINEL";
+    fs::write(
+        omp_dir.join("2026-12-01T10-05-00-000Z_omp2.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": omp_id_2,
+                "timestamp": "2026-12-01T10:05:00Z"
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-12-01T10:05:01Z",
+                "message": { "role": "user", "content": [{ "type": "text", "text": "adv omp session 2" }] }
+            }),
+        ),
+    )
+    .unwrap();
+
+    // Sync all harnesses under fake HOME
+    let db = ext.join("adv.sqlite");
+    let sync_out = Command::new(bin())
+        .env("HOME", home)
+        .args(["sync", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        sync_out.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+
+    struct ResumeCase<'a> {
+        session_id: String,
+        start_dir: &'a std::path::Path,
+        expected_cwd: &'a std::path::Path,
+        expected_config_dir: Option<&'a std::path::Path>,
+        expected_argv: Vec<&'a str>,
+    }
+
+    let cases = vec![
+        ResumeCase {
+            session_id: format!("claude:{claude_id_1}"),
+            start_dir: &scratch_cwd,
+            expected_cwd: &home_sub_dir,
+            expected_config_dir: None,
+            expected_argv: vec!["-r", claude_id_1],
+        },
+        ResumeCase {
+            session_id: format!("claude:{claude_id_2}"),
+            start_dir: &scratch_cwd,
+            expected_cwd: home,
+            expected_config_dir: Some(&claude_alt_dir),
+            expected_argv: vec!["-r", claude_id_2],
+        },
+        ResumeCase {
+            session_id: format!("claude:{claude_id_3}"),
+            start_dir: &dash_parent,
+            expected_cwd: &dash_dir,
+            expected_config_dir: None,
+            expected_argv: vec!["-r", claude_id_3],
+        },
+        ResumeCase {
+            session_id: format!("codex:{codex_id_1}"),
+            start_dir: &scratch_cwd,
+            expected_cwd: &abs_dir,
+            expected_config_dir: None,
+            expected_argv: vec!["resume", codex_id_1],
+        },
+        ResumeCase {
+            session_id: format!("codex:{codex_id_2}"),
+            start_dir: &scratch_cwd,
+            expected_cwd: &scratch_cwd,
+            expected_config_dir: None,
+            expected_argv: vec!["resume", codex_id_2],
+        },
+        ResumeCase {
+            session_id: "agy:conv-adv_1".to_string(),
+            start_dir: &scratch_cwd,
+            expected_cwd: &home_inject_dir,
+            expected_config_dir: None,
+            expected_argv: vec!["--conversation", "conv-adv_1"],
+        },
+        ResumeCase {
+            session_id: "agy:sigint:conv-adv_2".to_string(),
+            start_dir: &scratch_cwd,
+            expected_cwd: &abs_dir,
+            expected_config_dir: None,
+            expected_argv: vec!["--conversation", "conv-adv_2"],
+        },
+        ResumeCase {
+            session_id: "agy:conv-adv_nocwd".to_string(),
+            start_dir: &scratch_cwd,
+            expected_cwd: &scratch_cwd,
+            expected_config_dir: None,
+            expected_argv: vec!["--conversation", "conv-adv_nocwd"],
+        },
+        ResumeCase {
+            session_id: format!("omp:{omp_id_1}"),
+            start_dir: &scratch_cwd,
+            expected_cwd: &home_sub_dir,
+            expected_config_dir: None,
+            expected_argv: vec!["--resume", omp_id_1],
+        },
+        ResumeCase {
+            session_id: format!("omp:{omp_id_2}"),
+            start_dir: &scratch_cwd,
+            expected_cwd: &scratch_cwd,
+            expected_config_dir: None,
+            expected_argv: vec!["--resume", omp_id_2],
+        },
+    ];
+
+    let stub_path = format!("{}:/usr/bin:/bin", bin_dir.display());
+    for ResumeCase {
+        session_id,
+        start_dir,
+        expected_cwd,
+        expected_config_dir,
+        expected_argv,
+    } in cases
+    {
+        let read_out = Command::new(bin())
+            .env("HOME", home)
+            .args([
+                "read",
+                "--db",
+                db.to_str().unwrap(),
+                "--no-sync",
+                "--json",
+                &session_id,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            read_out.status.success(),
+            "read {session_id} failed: {}",
+            String::from_utf8_lossy(&read_out.stderr)
+        );
+        let j: Value = serde_json::from_slice(&read_out.stdout).unwrap();
+        let resume_cmd = j["resume_cmd"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing resume_cmd for {session_id}: {j}"));
+        assert!(
+            !resume_cmd.is_empty(),
+            "empty resume_cmd for {session_id}"
+        );
+
+        for shell in ["sh", "zsh"] {
+            let _ = fs::remove_file(&capture_file);
+            let run = Command::new(shell)
+                .arg("-c")
+                .arg(resume_cmd)
+                .current_dir(start_dir)
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", &stub_path)
+                .env("SENTINEL", &sentinel)
+                .env("CAPTURE_FILE", &capture_file)
+                .output()
+                .unwrap();
+
+            assert!(
+                !sentinel.exists(),
+                "{shell} executed injected command for {session_id}! resume_cmd={resume_cmd}"
+            );
+            assert!(
+                run.status.success(),
+                "{shell} failed for {session_id} (resume_cmd={resume_cmd}): stderr={}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+
+            let raw = fs::read(&capture_file).unwrap_or_else(|e| {
+                panic!("stub did not write capture for {session_id} under {shell} (resume_cmd={resume_cmd}): {e}")
+            });
+            let mut fields: Vec<String> = raw
+                .split(|&b| b == 0)
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            assert_eq!(fields.pop().as_deref(), Some(""), "trailing NUL missing");
+
+            let got_cwd = PathBuf::from(&fields[0]);
+            let want_cwd = fs::canonicalize(expected_cwd).unwrap();
+            assert_eq!(
+                got_cwd, want_cwd,
+                "{shell} wrong cwd for {session_id} (resume_cmd={resume_cmd})"
+            );
+
+            let got_cfg = &fields[1];
+            match expected_config_dir {
+                Some(want_cfg) => {
+                    assert_eq!(
+                        fs::canonicalize(got_cfg).unwrap(),
+                        fs::canonicalize(want_cfg).unwrap(),
+                        "{shell} wrong CLAUDE_CONFIG_DIR for {session_id} (resume_cmd={resume_cmd})"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        got_cfg, "",
+                        "{shell} unexpected CLAUDE_CONFIG_DIR for {session_id} (resume_cmd={resume_cmd})"
+                    );
+                }
+            }
+
+            let got_argv: Vec<&str> = fields[2..].iter().map(String::as_str).collect();
+            assert_eq!(
+                got_argv, expected_argv,
+                "{shell} wrong argv for {session_id} (resume_cmd={resume_cmd})"
+            );
+        }
+    }
 }

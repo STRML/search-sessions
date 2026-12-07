@@ -171,15 +171,42 @@ fn is_default_config_dir(config_dir: &Path) -> bool {
         .is_some_and(|n| n == DEFAULT_CONFIG_DIR)
 }
 
+pub(crate) fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub(crate) fn shell_quote_path(s: &str) -> String {
+    if s == "~" {
+        "~".to_string()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        format!("~/{}", shell_quote(rest))
+    } else {
+        shell_quote(s)
+    }
+}
+
+pub(crate) fn shell_cd(project: &str) -> String {
+    let quoted = shell_quote_path(project);
+    if project.starts_with('-') {
+        format!("cd -- {quoted}")
+    } else {
+        format!("cd {quoted}")
+    }
+}
+
 pub(crate) fn resume_command(config_dir: Option<&Path>, project: &str, session_id: &str) -> String {
     let env = config_dir
         .filter(|dir| !is_default_config_dir(dir))
         .map(|dir| {
             let shown = format_project_path(&dir.to_string_lossy());
-            format!("CLAUDE_CONFIG_DIR={shown} ")
+            format!("CLAUDE_CONFIG_DIR={} ", shell_quote_path(&shown))
         })
         .unwrap_or_default();
-    format!("cd {project} && {env}claude -r {session_id}")
+    format!(
+        "{} && {env}claude -r {}",
+        shell_cd(project),
+        shell_quote(session_id)
+    )
 }
 
 fn openclaw_sessions_dir(agent: &str) -> PathBuf {

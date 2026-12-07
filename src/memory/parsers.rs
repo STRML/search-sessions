@@ -8,7 +8,10 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use crate::{encode_project_folder, floor_char_boundary, format_project_path, resume_command};
+use crate::{
+    encode_project_folder, floor_char_boundary, format_project_path, resume_command, shell_cd,
+    shell_quote,
+};
 
 use super::Harness;
 
@@ -1339,12 +1342,18 @@ pub fn parse_codex_file(
         }
     }
 
+    let quoted_id = shell_quote(&native_id);
     let resume = project_path
         .as_deref()
-        .map(|p| format!("cd {} && codex resume {}", format_project_path(p), native_id))
+        .map(|p| {
+            format!(
+                "{} && codex resume {quoted_id}",
+                shell_cd(&format_project_path(p))
+            )
+        })
         .or_else(|| {
             if full_replace {
-                Some(format!("codex resume {native_id}"))
+                Some(format!("codex resume {quoted_id}"))
             } else {
                 None
             }
@@ -1643,15 +1652,15 @@ pub fn parse_agy_file(
     }
 
     let launcher = agy_isolated_launcher(profile).unwrap_or("agy");
+    let quoted_id = shell_quote(conv_id);
     let proj_for_resume = project_path.as_deref().unwrap_or("");
     let resume = if !proj_for_resume.is_empty() {
         Some(format!(
-            "cd {} && {launcher} --conversation {}",
-            format_project_path(proj_for_resume),
-            conv_id
+            "{} && {launcher} --conversation {quoted_id}",
+            shell_cd(&format_project_path(proj_for_resume))
         ))
     } else {
-        Some(format!("{launcher} --conversation {conv_id}"))
+        Some(format!("{launcher} --conversation {quoted_id}"))
     };
 
     let summary_mod = summary
@@ -2013,12 +2022,18 @@ pub fn parse_omp_file(
         }
     }
 
+    let quoted_id = shell_quote(&native_id);
     let resume = project_path
         .as_deref()
-        .map(|p| format!("cd {} && omp --resume {}", format_project_path(p), native_id))
+        .map(|p| {
+            format!(
+                "{} && omp --resume {quoted_id}",
+                shell_cd(&format_project_path(p))
+            )
+        })
         .or_else(|| {
             if full_replace {
-                Some(format!("omp --resume {native_id}"))
+                Some(format!("omp --resume {quoted_id}"))
             } else {
                 None
             }
