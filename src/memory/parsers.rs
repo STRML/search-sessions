@@ -46,6 +46,7 @@ pub struct SessionPatch {
     pub file_size: u64,
     pub mtime_ns: i64,
     pub full_replace: bool,
+    pub malformed_lines: usize,
     pub skip_reason: Option<&'static str>,
 }
 
@@ -197,6 +198,57 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn parse_jsonl_line(
+    line_buf: &[u8],
+    ends_with_nl: bool,
+    strict: bool,
+    maybe_relevant: impl FnOnce(&[u8]) -> bool,
+    byte_offset: &mut u64,
+    malformed_lines: &mut usize,
+) -> Option<Value> {
+    let n = line_buf.len() as u64;
+    if strict {
+        if line_buf.iter().all(u8::is_ascii_whitespace) {
+            if ends_with_nl {
+                *byte_offset += n;
+            }
+            return None;
+        }
+        match serde_json::from_slice::<Value>(line_buf) {
+            Ok(v) if v.is_object() => {
+                *byte_offset += n;
+                Some(v)
+            }
+            _ => {
+                *malformed_lines += 1;
+                if ends_with_nl {
+                    *byte_offset += n;
+                }
+                None
+            }
+        }
+    } else {
+        if !maybe_relevant(line_buf) {
+            if ends_with_nl {
+                *byte_offset += n;
+            }
+            return None;
+        }
+        match serde_json::from_slice::<Value>(line_buf) {
+            Ok(v) => {
+                *byte_offset += n;
+                Some(v)
+            }
+            Err(_) => {
+                if ends_with_nl {
+                    *byte_offset += n;
+                }
+                None
+            }
+        }
+    }
 }
 
 pub fn sanitize_text(s: &str) -> String {
@@ -579,6 +631,7 @@ fn claude_line_maybe_relevant(line: &[u8]) -> bool {
 
 // ─── Claude Code Parser ─────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub fn parse_claude_file(
     path: &Path,
     profile: &str,
@@ -587,6 +640,7 @@ pub fn parse_claude_file(
     start_seq: i64,
     tool_result_cap: usize,
     index_meta: &HashMap<String, ClaudeIndexMeta>,
+    validate_all_lines: bool,
 ) -> Result<SessionPatch, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let file_size = meta.len();
@@ -595,8 +649,10 @@ pub fn parse_claude_file(
     let fallback_ts = mtime_to_iso(mtime);
 
     let full_replace = start_offset == 0 || file_size < start_offset;
+    let strict = full_replace && validate_all_lines;
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
+    let mut malformed_lines = 0usize;
 
     // Determine session_id and subagent hierarchy from path
     let stem = path
@@ -679,24 +735,15 @@ pub fn parse_claude_file(
         }
         let ends_with_nl = line_buf.last() == Some(&b'\n');
 
-        if !claude_line_maybe_relevant(&line_buf) {
-            if ends_with_nl {
-                byte_offset += n as u64;
-            }
+        let Some(record) = parse_jsonl_line(
+            &line_buf,
+            ends_with_nl,
+            strict,
+            claude_line_maybe_relevant,
+            &mut byte_offset,
+            &mut malformed_lines,
+        ) else {
             continue;
-        }
-
-        let record: Value = match serde_json::from_slice(&line_buf) {
-            Ok(v) => {
-                byte_offset += n as u64;
-                v
-            }
-            Err(_) => {
-                if ends_with_nl {
-                    byte_offset += n as u64;
-                }
-                continue;
-            }
         };
 
         let Some(rec_type) = record.get("type").and_then(|v| v.as_str()) else {
@@ -962,6 +1009,7 @@ pub fn parse_claude_file(
         file_size,
         mtime_ns,
         full_replace,
+        malformed_lines,
         skip_reason: None,
     })
 }
@@ -997,6 +1045,7 @@ pub fn parse_codex_file(
     start_offset: u64,
     start_seq: i64,
     tool_result_cap: usize,
+    validate_all_lines: bool,
 ) -> Result<SessionPatch, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let file_size = meta.len();
@@ -1005,8 +1054,10 @@ pub fn parse_codex_file(
     let fallback_ts = mtime_to_iso(mtime);
 
     let full_replace = start_offset == 0 || file_size < start_offset;
+    let strict = full_replace && validate_all_lines;
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
+    let mut malformed_lines = 0usize;
 
     let mut native_id = codex_session_id_from_filename(path);
     let mut project_path: Option<String> = None;
@@ -1040,24 +1091,15 @@ pub fn parse_codex_file(
         let is_first = line_idx == 0 && seek_pos == 0;
         line_idx += 1;
 
-        if !is_first && !codex_line_maybe_relevant(&line_buf) {
-            if ends_with_nl {
-                byte_offset += n as u64;
-            }
+        let Some(record) = parse_jsonl_line(
+            &line_buf,
+            ends_with_nl,
+            strict,
+            |buf| is_first || codex_line_maybe_relevant(buf),
+            &mut byte_offset,
+            &mut malformed_lines,
+        ) else {
             continue;
-        }
-
-        let record: Value = match serde_json::from_slice(&line_buf) {
-            Ok(v) => {
-                byte_offset += n as u64;
-                v
-            }
-            Err(_) => {
-                if ends_with_nl {
-                    byte_offset += n as u64;
-                }
-                continue;
-            }
         };
 
         let rec_type = record.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1108,6 +1150,7 @@ pub fn parse_codex_file(
                         file_size,
                         mtime_ns,
                         full_replace: true,
+                        malformed_lines,
                         skip_reason: Some("codex:guardian_review"),
                     });
                 }
@@ -1385,6 +1428,7 @@ pub fn parse_codex_file(
         file_size,
         mtime_ns,
         full_replace,
+        malformed_lines,
         skip_reason: None,
     })
 }
@@ -1484,6 +1528,7 @@ pub fn build_session_resume_cmd(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn parse_agy_file(
     path: &Path,
     profile: &str,
@@ -1492,6 +1537,7 @@ pub fn parse_agy_file(
     start_seq: i64,
     tool_result_cap: usize,
     summaries: &HashMap<String, AgySummary>,
+    validate_all_lines: bool,
 ) -> Result<SessionPatch, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let file_size = meta.len();
@@ -1500,8 +1546,10 @@ pub fn parse_agy_file(
     let fallback_ts = mtime_to_iso(mtime);
 
     let full_replace = start_offset == 0 || file_size < start_offset;
+    let strict = full_replace && validate_all_lines;
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
+    let mut malformed_lines = 0usize;
 
     let summary = summaries.get(conv_id);
     let project_path = summary
@@ -1548,17 +1596,15 @@ pub fn parse_agy_file(
         }
         let ends_with_nl = line_buf.last() == Some(&b'\n');
 
-        let record: Value = match serde_json::from_slice(&line_buf) {
-            Ok(v) => {
-                byte_offset += n as u64;
-                v
-            }
-            Err(_) => {
-                if ends_with_nl {
-                    byte_offset += n as u64;
-                }
-                continue;
-            }
+        let Some(record) = parse_jsonl_line(
+            &line_buf,
+            ends_with_nl,
+            strict,
+            |_| true,
+            &mut byte_offset,
+            &mut malformed_lines,
+        ) else {
+            continue;
         };
 
         let Some(rec_type) = record.get("type").and_then(|v| v.as_str()) else {
@@ -1771,6 +1817,7 @@ pub fn parse_agy_file(
         file_size,
         mtime_ns,
         full_replace,
+        malformed_lines,
         skip_reason: None,
     })
 }
@@ -1805,6 +1852,7 @@ pub fn parse_omp_file(
     start_offset: u64,
     start_seq: i64,
     tool_result_cap: usize,
+    validate_all_lines: bool,
 ) -> Result<SessionPatch, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let file_size = meta.len();
@@ -1813,8 +1861,10 @@ pub fn parse_omp_file(
     let fallback_ts = mtime_to_iso(mtime);
 
     let full_replace = start_offset == 0 || file_size < start_offset;
+    let strict = full_replace && validate_all_lines;
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
+    let mut malformed_lines = 0usize;
 
     let mut native_id = omp_session_id_from_filename(path);
     let mut project_path: Option<String> = None;
@@ -1843,24 +1893,15 @@ pub fn parse_omp_file(
         }
         let ends_with_nl = line_buf.last() == Some(&b'\n');
 
-        if !omp_line_maybe_relevant(&line_buf) {
-            if ends_with_nl {
-                byte_offset += n as u64;
-            }
+        let Some(record) = parse_jsonl_line(
+            &line_buf,
+            ends_with_nl,
+            strict,
+            omp_line_maybe_relevant,
+            &mut byte_offset,
+            &mut malformed_lines,
+        ) else {
             continue;
-        }
-
-        let record: Value = match serde_json::from_slice(&line_buf) {
-            Ok(v) => {
-                byte_offset += n as u64;
-                v
-            }
-            Err(_) => {
-                if ends_with_nl {
-                    byte_offset += n as u64;
-                }
-                continue;
-            }
         };
 
         let Some(rec_type) = record.get("type").and_then(|v| v.as_str()) else {
@@ -2131,6 +2172,7 @@ pub fn parse_omp_file(
         file_size,
         mtime_ns,
         full_replace,
+        malformed_lines,
         skip_reason: None,
     })
 }

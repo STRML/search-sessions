@@ -444,20 +444,33 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
     Ok(map)
 }
 
+struct CommitOutcome {
+    turns_added: usize,
+    files_synced: usize,
+    files_skipped_noise: usize,
+    files_refused: usize,
+}
+
 fn commit_chunk(
     conn: &mut Connection,
     patches: &[SessionPatch],
-    had_watermark: &HashSet<String>,
+    had_watermark: &HashMap<String, String>,
     authoritative_parent: &HashSet<String>,
     fts_mode: FtsMode,
-) -> Result<usize, String> {
+) -> Result<CommitOutcome, String> {
     let tx = conn
         .transaction()
         .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
     let mut turns_added = 0usize;
+    let mut files_synced = 0usize;
+    let mut files_skipped_noise = 0usize;
+    let mut files_refused = 0usize;
 
     {
+        let mut count_session_turns = tx
+            .prepare_cached("SELECT COUNT(*) FROM turns WHERE session_id = ?1")
+            .map_err(|e| e.to_string())?;
         let mut upsert_session = tx
             .prepare_cached(
                 "INSERT INTO sessions (
@@ -553,8 +566,35 @@ fn commit_chunk(
 
         for p in patches {
             // If this file previously had a watermark and is being full-replaced (file shrank/rewritten),
-            // cleanly remove its old FTS + turn rows first.
-            if p.full_replace && had_watermark.contains(&p.source_path) {
+            // refuse destructive replacement when parsed output drops turns due to malformed lines or
+            // an unexpected empty truncation, leaving existing turns and the old watermark intact so
+            // the next sync retries.
+            if p.full_replace
+                && let Some(prev_session_id) = had_watermark.get(&p.source_path)
+            {
+                let mut existing_turns: i64 = count_session_turns
+                    .query_row([&p.session_id], |r| r.get(0))
+                    .map_err(|e| format!("count turns {}: {e}", p.session_id))?;
+                if prev_session_id != &p.session_id {
+                    let prev_turns: i64 = count_session_turns
+                        .query_row([prev_session_id], |r| r.get(0))
+                        .map_err(|e| format!("count turns {prev_session_id}: {e}"))?;
+                    existing_turns += prev_turns;
+                }
+                if existing_turns > 0
+                    && (p.turns.len() as i64) < existing_turns
+                    && (p.malformed_lines > 0 || (p.turns.is_empty() && p.skip_reason.is_none()))
+                {
+                    eprintln!(
+                        "WARN: refusing full replace of {}: parsed {} turns vs {} indexed (malformed_lines={}); preserving indexed turns and watermark",
+                        p.source_path,
+                        p.turns.len(),
+                        existing_turns,
+                        p.malformed_lines
+                    );
+                    files_refused += 1;
+                    continue;
+                }
                 delete_session_turns(&tx, &p.session_id, fts_mode)?;
             }
 
@@ -651,12 +691,23 @@ fn commit_chunk(
                     skip_reason_str,
                 ])
                 .map_err(|e| format!("upsert watermark {}: {e}", p.source_path))?;
+
+            if p.skip_reason.is_some() {
+                files_skipped_noise += 1;
+            } else {
+                files_synced += 1;
+            }
         }
     }
 
     tx.commit()
         .map_err(|e| format!("Failed to commit transaction: {e}"))?;
-    Ok(turns_added)
+    Ok(CommitOutcome {
+        turns_added,
+        files_synced,
+        files_skipped_noise,
+        files_refused,
+    })
 }
 
 pub fn run_sync(args: SyncArgs) -> Result<(), String> {
@@ -906,6 +957,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         file_size: meta.len(),
                         mtime_ns,
                         full_replace: false,
+                        malformed_lines: 0,
                         skip_reason: Some(reason),
                     });
                 }
@@ -913,6 +965,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                 let (offset, next_seq) = wm
                     .map(|w| (w.byte_offset, w.last_seq + 1))
                     .unwrap_or((0, 0));
+                let validate_all_lines = wm.is_some();
                 let mut patch = match item.harness {
                     Harness::Claude => parse_claude_file(
                         &item.path,
@@ -922,6 +975,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         next_seq,
                         args.tool_result_cap,
                         &claude_index_meta,
+                        validate_all_lines,
                     ),
                     Harness::Codex => parse_codex_file(
                         &item.path,
@@ -929,6 +983,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         offset,
                         next_seq,
                         args.tool_result_cap,
+                        validate_all_lines,
                     ),
                     Harness::Agy => parse_agy_file(
                         &item.path,
@@ -938,6 +993,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         next_seq,
                         args.tool_result_cap,
                         agy_summaries.get(&item.config_dir).unwrap_or(&no_agy_summaries),
+                        validate_all_lines,
                     ),
                     Harness::Omp => parse_omp_file(
                         &item.path,
@@ -945,6 +1001,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         offset,
                         next_seq,
                         args.tool_result_cap,
+                        validate_all_lines,
                     ),
                 }?;
 
@@ -966,31 +1023,33 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         ));
                     }
                 }
-                if patch.full_replace && patch.skip_reason.is_none() {
-                    if let Some(reason) = classify_skip_reason(
+                if patch.full_replace
+                    && patch.skip_reason.is_none()
+                    && patch.malformed_lines == 0
+                    && let Some(reason) = classify_skip_reason(
                         patch.harness,
                         patch.project_path.as_deref(),
                         patch.preview.as_deref(),
-                    ) {
-                        patch.turns.clear();
-                        patch.new_byte_offset = patch.file_size;
-                        patch.last_seq = -1;
-                        patch.skip_reason = Some(reason);
-                    }
+                    )
+                {
+                    patch.turns.clear();
+                    patch.new_byte_offset = patch.file_size;
+                    patch.last_seq = -1;
+                    patch.skip_reason = Some(reason);
                 }
                 Ok(patch)
             })
             .collect();
 
         let mut ok_patches = Vec::with_capacity(parsed.len());
-        let mut had_wm = HashSet::new();
+        let mut had_wm: HashMap<String, String> = HashMap::new();
         let mut authoritative_parent = HashSet::new();
         for (idx, res) in parsed.into_iter().enumerate() {
             match res {
                 Ok(p) => {
                     let (item, prev_wm) = chunk[idx];
-                    if prev_wm.is_some() {
-                        had_wm.insert(p.source_path.clone());
+                    if let Some(w) = prev_wm {
+                        had_wm.insert(p.source_path.clone(), w.session_id.clone());
                     }
                     let has_parent_meta = match item.harness {
                         Harness::Claude => true,
@@ -1002,11 +1061,6 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                     if has_parent_meta {
                         authoritative_parent.insert(p.source_path.clone());
                     }
-                    if p.skip_reason.is_some() {
-                        files_skipped_noise += 1;
-                    } else {
-                        files_synced += 1;
-                    }
                     ok_patches.push(p);
                 }
                 Err(e) => {
@@ -1017,13 +1071,17 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         }
 
         if !ok_patches.is_empty() {
-            turns_added += commit_chunk(
+            let outcome = commit_chunk(
                 &mut conn,
                 &ok_patches,
                 &had_wm,
                 &authoritative_parent,
                 args.fts_mode,
             )?;
+            turns_added += outcome.turns_added;
+            files_synced += outcome.files_synced;
+            files_skipped_noise += outcome.files_skipped_noise;
+            files_errored += outcome.files_refused;
         }
     }
 
