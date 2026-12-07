@@ -114,7 +114,7 @@ $ search-sessions sql "SELECT harness, profile, COUNT(*) AS sessions FROM sessio
 | `prose` | One column: user, assistant, and tool_use turns | Plain BM25 |
 | `flat` | One column: every non-system turn | Plain BM25 |
 
-An existing database keeps its mode. Switching modes means `sync --rebuild --fts-mode <mode>`; a plain `sync` with a different mode errors out. Tool calls and results are cut at 16384 bytes per turn by default (`--tool-result-cap`, `0` for no cap). The cap applies when a file is indexed, so changing it takes `sync --rebuild --tool-result-cap <n>`.
+An existing database keeps its mode. Switching modes means `sync --rebuild --fts-mode <mode>`; a plain `sync` with a different mode errors out. Tool calls and results are cut at 16384 bytes per turn by default (`--tool-result-cap`, `0` for no cap). The cap applies when a file is indexed, so changing it takes `sync --rebuild --fts-mode <mode> --tool-result-cap <n>` (a rebuild without `--fts-mode` creates a `weighted` index).
 
 ## Auto-sync
 
