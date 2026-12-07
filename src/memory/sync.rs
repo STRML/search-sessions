@@ -711,6 +711,7 @@ pub fn maybe_auto_sync(db_override: Option<&Path>, no_sync: bool) {
 
 fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
     let start = Instant::now();
+    let full_scope = args.harness.is_empty() && args.since_days.is_none() && args.file_list.is_none();
     let db_path = args.db.unwrap_or_else(default_db_path);
     let mut conn = open_write(&db_path, args.fts_mode, args.tool_result_cap, args.rebuild)?;
     let watermarks = load_watermarks(&conn)?;
@@ -920,7 +921,9 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
 
     // Record last_synced_at (Unix seconds) only when session files were actually visible;
     // a sandboxed run that discovers 0 files must not reset the 5m TTL and mask staleness.
-    if files_discovered > 0 {
+    // A sync limited by harness, age or file list did not look everywhere, so it leaves the
+    // freshness stamp alone and auto-sync still covers the rest.
+    if files_discovered > 0 && full_scope {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())

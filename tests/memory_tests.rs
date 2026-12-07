@@ -875,3 +875,37 @@ fn test_file_list_label_cannot_override_agy_profile_from_path() {
         vec![row("agy:sigint:conv-8", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-8")]
     );
 }
+
+fn last_synced_at(db: &std::path::Path) -> Option<String> {
+    Connection::open(db)
+        .unwrap()
+        .query_row("SELECT value FROM meta WHERE key = 'last_synced_at'", [], |r| r.get(0))
+        .ok()
+}
+
+#[test]
+fn test_restricted_sync_leaves_freshness_stamp_alone() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(home, ".gemini/antigravity-cli", "conv-1", "/Users/test/main", "fresh_needle");
+    let db = home.join("idx.sqlite");
+    let sync = |extra: &[&str]| {
+        let out = Command::new(bin())
+            .env("HOME", home)
+            .args(["sync", "--db", db.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    sync(&["--harness", "agy"]);
+    assert_eq!(sessions_matching(&db, "fresh_needle").len(), 1, "the restricted sync indexed the file");
+    assert_eq!(last_synced_at(&db), None);
+
+    sync(&["--since-days", "3650"]);
+    assert_eq!(last_synced_at(&db), None);
+
+    sync(&[]);
+    assert!(last_synced_at(&db).is_some());
+}
