@@ -891,6 +891,42 @@ fn test_rekey_leaves_a_shared_old_id_to_its_other_file() {
 }
 
 #[test]
+fn test_rekey_keeps_old_rows_while_transcript_reads_short() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-5", "/Users/test/kevin", "short_needle");
+    let transcript = home.join(".agy-sigint/.gemini/antigravity-cli/brain/conv-5/.system_generated/logs/transcript_full.jsonl");
+    let full = fs::read_to_string(&transcript).unwrap();
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    legacy_rekey(&db, "agy:sigint:conv-5", "agy:conv-5", "");
+
+    fs::write(&transcript, "").unwrap();
+    let out = Command::new(bin())
+        .env("HOME", home)
+        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
+        .output()
+        .unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["files_errored"], 1);
+    assert_eq!(sessions_matching(&db, "short_needle"), vec!["agy:conv-5"]);
+
+    fs::write(&transcript, full).unwrap();
+    sync_agy(home, &db);
+    assert_eq!(sessions_matching(&db, "short_needle"), vec!["agy:sigint:conv-5"]);
+}
+
+#[test]
+fn test_agy_conversation_folder_with_colon_is_not_indexed() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(home, ".gemini/antigravity-cli", "sigint:conv-1", "/Users/test/main", "colon_needle");
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    assert!(agy_rows(&db).is_empty());
+}
+
+#[test]
 fn test_file_list_label_cannot_override_agy_profile_from_path() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();

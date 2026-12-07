@@ -11,6 +11,7 @@ use crate::claude_config_dirs;
 
 use super::db::{delete_session_turns, open_write};
 use super::parsers::{
+    valid_agy_conv_id,
     AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, agy_session_id, classify_skip_reason, load_agy_summaries,
     load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file, parse_codex_file,
     parse_omp_file,
@@ -47,6 +48,7 @@ struct SyncSummary {
     files_skipped_unchanged: usize,
     files_skipped_noise: usize,
     files_synced: usize,
+    files_rekeyed: usize,
     files_errored: usize,
     turns_added: usize,
     elapsed_ms: u128,
@@ -215,6 +217,9 @@ fn discover_files(
                     continue;
                 }
                 let conv_id = entry.file_name().to_string_lossy().into_owned();
+                if !valid_agy_conv_id(&conv_id) {
+                    continue;
+                }
                 let logs = entry.path().join(".system_generated").join("logs");
                 let full = logs.join("transcript_full.jsonl");
                 let compact = logs.join("transcript.jsonl");
@@ -266,7 +271,7 @@ fn discover_files(
 
 /// The profile an agy transcript belongs to, read from where it lives rather than from a list label:
 /// `~/.agy-<name>/.gemini/antigravity-cli` -> `.agy-<name>`, `<home>/.gemini/antigravity-cli` -> `antigravity-cli`.
-fn agy_profile_for_base(base: &Path, label: &str) -> String {
+fn agy_profile_for_base(base: &Path) -> String {
     let gemini = base.parent();
     let home_name = gemini
         .and_then(Path::parent)
@@ -276,10 +281,7 @@ fn agy_profile_for_base(base: &Path, label: &str) -> String {
     if home_name.starts_with(".agy-") && agy_isolated_launcher(&home_name).is_some() {
         return home_name;
     }
-    if gemini.and_then(Path::file_name).is_some_and(|n| n == ".gemini") {
-        return "antigravity-cli".to_string();
-    }
-    label.to_string()
+    "antigravity-cli".to_string()
 }
 
 fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>), String> {
@@ -337,11 +339,14 @@ fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>), St
                     .and_then(|p| p.parent())
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| PathBuf::from("/"));
-                profile = agy_profile_for_base(&base, &profile);
+                profile = agy_profile_for_base(&base);
                 (base, conv_id)
             }
         };
 
+        if harness == Harness::Agy && !valid_agy_conv_id(&native_hint) {
+            continue;
+        }
         found.push(DiscoveredFile {
             harness,
             profile,
@@ -445,25 +450,32 @@ fn rekey_file(
         summaries,
     )?;
     classify_noise(&mut patch);
+    if !summaries.contains_key(&item.native_hint) {
+        return Err("no conversation summary for it yet; retrying next sync".to_string());
+    }
     let own: HashSet<String> = std::iter::once(patch.source_path.clone()).collect();
 
     let tx = conn
         .transaction()
         .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+    let sharers: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sync_watermarks WHERE session_id = ?1 AND skipped = 0 AND source_path != ?2",
+            params![old_id, patch.source_path],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("count sharers of {old_id}: {e}"))?;
+    let old_turns: i64 = tx
+        .query_row("SELECT COUNT(*) FROM turns WHERE session_id = ?1", [old_id], |r| r.get(0))
+        .map_err(|e| format!("count turns of {old_id}: {e}"))?;
+    let parsed = patch.turns.len() as i64;
+    let short = if sharers == 0 { parsed < old_turns } else { parsed == 0 };
+    if patch.skip_reason.is_none() && short {
+        return Err(format!(
+            "parsed {parsed} turns, {old_id} holds {old_turns}; keeping the old rows until the transcript reads in full"
+        ));
+    }
     write_patches(&tx, std::slice::from_ref(&patch), &own, fts_mode)?;
-    tx.execute(
-        "UPDATE sessions SET
-            project_path = CASE WHEN project_path IN ('', 'unknown')
-                THEN COALESCE((SELECT o.project_path FROM sessions o WHERE o.session_id = ?2), project_path)
-                ELSE project_path END,
-            title = CASE WHEN title = ''
-                THEN COALESCE((SELECT o.title FROM sessions o WHERE o.session_id = ?2), '') ELSE title END,
-            preview = CASE WHEN preview = ''
-                THEN COALESCE((SELECT o.preview FROM sessions o WHERE o.session_id = ?2), '') ELSE preview END
-         WHERE session_id = ?1",
-        params![patch.session_id, old_id],
-    )
-    .map_err(|e| format!("carry fields {old_id}: {e}"))?;
     tx.execute(
         "UPDATE sync_watermarks SET mtime_ns = 0, byte_offset = 0, last_seq = -1
          WHERE session_id = ?1 AND skipped = 0",
@@ -583,8 +595,6 @@ fn write_patches(
             // cleanly remove its old FTS + turn rows first.
             if p.full_replace && had_watermark.contains(&p.source_path) {
                 delete_session_turns(tx, &p.session_id, fts_mode)?;
-                tx.execute("DELETE FROM sessions WHERE session_id = ?1", [&p.session_id])
-                    .map_err(|e| format!("reset session {}: {e}", p.session_id))?;
             }
 
             if !p.turns.is_empty() {
@@ -837,6 +847,8 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         .iter()
         .filter(|item| id_changed(item, watermarks.get(item.path.to_string_lossy().as_ref())))
         .collect();
+    let mut files_rekeyed = 0usize;
+    let mut rekey_failed: HashSet<&Path> = HashSet::new();
     if !renamed.is_empty() {
         let mut rekey_summaries: HashMap<PathBuf, HashMap<String, AgySummary>> = HashMap::new();
         for item in renamed {
@@ -845,8 +857,12 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
             let sums = rekey_summaries
                 .entry(item.config_dir.clone())
                 .or_insert_with(|| load_agy_summaries(&item.config_dir));
-            if let Err(e) = rekey_file(&mut conn, item, &old_id, sums, args.tool_result_cap, args.fts_mode) {
-                eprintln!("WARN: re-key {key}: {e}");
+            match rekey_file(&mut conn, item, &old_id, sums, args.tool_result_cap, args.fts_mode) {
+                Ok(()) => files_rekeyed += 1,
+                Err(e) => {
+                    eprintln!("WARN: re-key {key}: {e}");
+                    rekey_failed.insert(item.path.as_path());
+                }
             }
         }
         watermarks = load_watermarks(&conn)?;
@@ -855,6 +871,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
     // Filter out files whose (file_size, mtime_ns) match their recorded watermark
     let dirty: Vec<(&DiscoveredFile, Option<&Watermark>)> = discovered
         .par_iter()
+        .filter(|item| !rekey_failed.contains(item.path.as_path()))
         .filter_map(|item| {
             let meta = fs::metadata(&item.path).ok()?;
             let size = meta.len();
@@ -870,7 +887,8 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         })
         .collect();
 
-    let files_skipped_unchanged = files_discovered - dirty.len();
+    let files_skipped_unchanged =
+        files_discovered.saturating_sub(dirty.len() + files_rekeyed + rekey_failed.len());
 
     // Only load auxiliary metadata maps if there are dirty files for those harnesses
     let has_dirty_claude = dirty.iter().any(|(d, _)| d.harness == Harness::Claude);
@@ -893,7 +911,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
 
     let mut files_synced = 0usize;
     let mut files_skipped_noise = 0usize;
-    let mut files_errored = 0usize;
+    let mut files_errored = rekey_failed.len();
     let mut turns_added = 0usize;
 
     const CHUNK_SIZE: usize = 256;
@@ -1047,6 +1065,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         files_skipped_unchanged,
         files_skipped_noise,
         files_synced,
+        files_rekeyed,
         files_errored,
         turns_added,
         elapsed_ms,

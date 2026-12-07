@@ -1396,6 +1396,12 @@ pub fn agy_isolated_launcher(profile: &str) -> Option<&str> {
 
 /// Default-profile sessions keep `agy:<id>`; isolated profiles get `agy:<name>:<id>` so the same
 /// conversation id in two profiles stays two sessions.
+/// Conversation ids are UUIDs; anything else (a `:` in particular) could collide with the
+/// `agy:<profile>:<id>` encoding, so such folders are not indexed.
+pub fn valid_agy_conv_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 pub fn agy_session_id(profile: &str, conv_id: &str) -> String {
     match agy_isolated_launcher(profile).and_then(|l| l.strip_prefix("agy-")) {
         Some(name) => format!("agy:{name}:{conv_id}"),
