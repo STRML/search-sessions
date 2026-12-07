@@ -872,7 +872,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                     ),
                 }?;
 
-                if let Some(w) = wm {
+                if let Some(w) = wm.filter(|_| item.harness == Harness::Agy) {
                     patch.session_id.clone_from(&w.session_id);
                 }
                 if patch.full_replace && patch.skip_reason.is_none() {
