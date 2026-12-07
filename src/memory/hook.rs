@@ -408,31 +408,52 @@ fn recall_output(
         .map(|term| quote_fts_term(term))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let mut pointers = rows_to_pointers(
+    let anchor_pointers = rows_to_pointers(
         search_hook_rows(conn, &anchor_query, current_id)?,
         current_key,
     );
+    let same_repo_anchors = anchor_pointers
+        .iter()
+        .filter(|pointer| pointer.repo_match)
+        .count();
+    let need_fallback = anchor_end < terms.len()
+        && (anchor_pointers.len() < RECALL_LIMIT
+            || (current_key.is_some() && same_repo_anchors < RECALL_LIMIT));
 
-    if pointers.len() < RECALL_LIMIT && anchor_end < terms.len() {
+    let mut pointers = if need_fallback {
         let fallback_query = terms[anchor_end..]
             .iter()
             .map(|term| quote_fts_term(term))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let seen: HashSet<_> = pointers
+        let seen: HashSet<_> = anchor_pointers
             .iter()
             .map(|pointer| pointer.session_id.clone())
             .collect();
-        let fallback = rows_to_pointers(
+        let fallback_pointers: Vec<_> = rows_to_pointers(
             search_hook_rows(conn, &fallback_query, current_id)?,
             current_key,
-        );
-        for pointer in fallback {
-            if !seen.contains(&pointer.session_id) {
-                pointers.push(pointer);
-            }
-        }
-    }
+        )
+        .into_iter()
+        .filter(|pointer| !seen.contains(&pointer.session_id))
+        .collect();
+
+        let (anchor_repo, anchor_other): (Vec<_>, Vec<_>) = anchor_pointers
+            .into_iter()
+            .partition(|pointer| pointer.repo_match);
+        let (fallback_repo, fallback_other): (Vec<_>, Vec<_>) = fallback_pointers
+            .into_iter()
+            .partition(|pointer| pointer.repo_match);
+
+        anchor_repo
+            .into_iter()
+            .chain(fallback_repo)
+            .chain(anchor_other)
+            .chain(fallback_other)
+            .collect()
+    } else {
+        anchor_pointers
+    };
 
     pointers.truncate(RECALL_LIMIT);
     Ok(nonempty(format_pointers(&pointers)))
@@ -567,10 +588,13 @@ fn recall_terms(conn: &Connection) -> Result<Vec<String>, String> {
     let mut terms = Vec::new();
     let mut postings = 0;
     for candidate in candidates {
-        postings += candidate.doc;
-        if postings > MAX_RECALL_POSTINGS || terms.len() >= MAX_RECALL_TERMS {
+        if terms.len() >= MAX_RECALL_TERMS {
             break;
         }
+        if postings + candidate.doc > MAX_RECALL_POSTINGS {
+            continue;
+        }
+        postings += candidate.doc;
         terms.push(candidate.raw);
     }
     Ok(terms)
@@ -952,7 +976,12 @@ fn redact(input: &str, long_runs: bool) -> String {
                 if let Some(value_start) = value_start {
                     let value_end = token_end(&output, value_start);
                     let value = &output[value_start..value_end];
-                    if scheme == "bearer" || looks_credential_like(value) {
+                    let matches_scheme = match scheme {
+                        "bearer" => true,
+                        "basic" => looks_credential_like(value) || is_basic_auth_base64(value),
+                        _ => looks_credential_like(value),
+                    };
+                    if matches_scheme {
                         ranges.push((value_start, value_end));
                     }
                 }
@@ -1061,7 +1090,7 @@ fn token_end(input: &str, start: usize) -> usize {
 }
 
 fn looks_credential_like(value: &str) -> bool {
-    let trimmed = value.trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'']);
+    let trimmed = value.trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'', '`']);
     let len = trimmed.len();
     let has_digit = trimmed.bytes().any(|byte| byte.is_ascii_digit());
     let has_token_punct = trimmed
@@ -1070,6 +1099,54 @@ fn looks_credential_like(value: &str) -> bool {
     let has_upper = trimmed.bytes().any(|byte| byte.is_ascii_uppercase());
     let has_lower = trimmed.bytes().any(|byte| byte.is_ascii_lowercase());
     len >= 16 || has_digit || has_token_punct || (len >= 8 && has_upper && has_lower)
+}
+
+fn is_basic_auth_base64(value: &str) -> bool {
+    let end = value
+        .bytes()
+        .position(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')))
+        .unwrap_or(value.len());
+    let bytes = &value.as_bytes()[..end];
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let mut decoded = Vec::with_capacity((bytes.len() / 4) * 3);
+    let mut seen_pad = false;
+    for chunk in bytes.chunks_exact(4) {
+        if seen_pad {
+            return false;
+        }
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if i < 2 || (i == 2 && chunk[3] != b'=') {
+                    return false;
+                }
+                pad += 1;
+                seen_pad = true;
+            } else if pad > 0 {
+                return false;
+            } else {
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return false,
+                };
+            }
+        }
+        decoded.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            decoded.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad == 0 {
+            decoded.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    decoded.contains(&b':')
 }
 
 fn is_base64_byte(byte: u8) -> bool {
@@ -1322,6 +1399,14 @@ mod tests {
         let mixed_basic = ["dXN", "lcj", "pw", "YXNz"].concat();
         assert!(super::has_credential_marker(&format!(
             "Basic {mixed_basic}"
+        )));
+        let short_basic = ["dT", "pw"].concat();
+        assert!(super::has_credential_marker(&format!(
+            "Basic {short_basic}"
+        )));
+        assert!(!redact_secrets(&format!("Basic {short_basic}")).contains(&short_basic));
+        assert!(super::has_credential_marker(&format!(
+            "Check `Basic {short_basic}`"
         )));
     }
 
