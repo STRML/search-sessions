@@ -432,6 +432,10 @@ fn commit_chunk(
                     END,
                     resume_cmd = CASE
                         WHEN sessions.resume_cmd = '' AND excluded.resume_cmd != '' THEN excluded.resume_cmd
+                        WHEN sessions.project_path IN ('', 'unknown')
+                            AND excluded.project_path NOT IN ('', 'unknown')
+                            AND excluded.resume_cmd != ''
+                        THEN excluded.resume_cmd
                         ELSE sessions.resume_cmd
                     END,
                     turn_count = (SELECT COUNT(*) FROM turns WHERE turns.session_id = excluded.session_id)",

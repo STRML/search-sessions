@@ -8,7 +8,10 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use crate::{encode_project_folder, floor_char_boundary, format_project_path, resume_command};
+use crate::{
+    encode_project_folder, floor_char_boundary, format_project_path, resume_command, shell_cd,
+    shell_quote,
+};
 
 use super::Harness;
 
@@ -1339,12 +1342,18 @@ pub fn parse_codex_file(
         }
     }
 
+    let quoted_id = shell_quote(&native_id);
     let resume = project_path
         .as_deref()
-        .map(|p| format!("cd {} && codex resume {}", format_project_path(p), native_id))
+        .map(|p| {
+            format!(
+                "{} && codex resume {quoted_id}",
+                shell_cd(&format_project_path(p))
+            )
+        })
         .or_else(|| {
             if full_replace {
-                Some(format!("codex resume {native_id}"))
+                Some(format!("codex resume {quoted_id}"))
             } else {
                 None
             }
@@ -1406,6 +1415,72 @@ pub fn agy_session_id(profile: &str, conv_id: &str) -> String {
     match agy_isolated_launcher(profile).and_then(|l| l.strip_prefix("agy-")) {
         Some(name) => format!("agy:{name}:{conv_id}"),
         None => format!("agy:{conv_id}"),
+    }
+}
+
+/// Build a shell-quoted resume command from persisted session columns (used to migrate
+/// pre-quoting databases and sanitize read-only queries against unmigrated databases).
+/// When `project_path == "unknown"`, `stored_resume_cmd` disambiguates a real relative directory
+/// named `unknown` (`cd ...`) from the missing-project sentinel.
+pub fn build_session_resume_cmd(
+    harness: Harness,
+    session_id: &str,
+    profile: &str,
+    project_path: &str,
+    stored_resume_cmd: &str,
+) -> String {
+    let has_project = !project_path.is_empty()
+        && (project_path != "unknown" || stored_resume_cmd.starts_with("cd "));
+    match harness {
+        Harness::Claude => {
+            if !has_project {
+                return String::new();
+            }
+            let native = session_id.strip_prefix("claude:").unwrap_or(session_id);
+            let target_id = native.split_once('/').map_or(native, |(parent, _)| parent);
+            let cfg_dir = dirs::home_dir()
+                .map(|h| h.join(profile))
+                .unwrap_or_else(|| PathBuf::from(profile));
+            let short = format_project_path(project_path);
+            resume_command(Some(&cfg_dir), &short, target_id)
+        }
+        Harness::Codex => {
+            let native = session_id.strip_prefix("codex:").unwrap_or(session_id);
+            let quoted_id = shell_quote(native);
+            if has_project {
+                format!(
+                    "{} && codex resume {quoted_id}",
+                    shell_cd(&format_project_path(project_path))
+                )
+            } else {
+                format!("codex resume {quoted_id}")
+            }
+        }
+        Harness::Agy => {
+            let conv_id = session_id.rsplit(':').next().unwrap_or(session_id);
+            let launcher = agy_isolated_launcher(profile).unwrap_or("agy");
+            let quoted_id = shell_quote(conv_id);
+            if has_project {
+                format!(
+                    "{} && {launcher} --conversation {quoted_id}",
+                    shell_cd(&format_project_path(project_path))
+                )
+            } else {
+                format!("{launcher} --conversation {quoted_id}")
+            }
+        }
+        Harness::Omp => {
+            let native = session_id.strip_prefix("omp:").unwrap_or(session_id);
+            let quoted_id = shell_quote(native);
+            if has_project {
+                format!(
+                    "{} && omp --resume {quoted_id}",
+                    shell_cd(&format_project_path(project_path))
+                )
+            } else {
+                format!("omp --resume {quoted_id}")
+            }
+        }
     }
 }
 
@@ -1643,15 +1718,15 @@ pub fn parse_agy_file(
     }
 
     let launcher = agy_isolated_launcher(profile).unwrap_or("agy");
+    let quoted_id = shell_quote(conv_id);
     let proj_for_resume = project_path.as_deref().unwrap_or("");
     let resume = if !proj_for_resume.is_empty() {
         Some(format!(
-            "cd {} && {launcher} --conversation {}",
-            format_project_path(proj_for_resume),
-            conv_id
+            "{} && {launcher} --conversation {quoted_id}",
+            shell_cd(&format_project_path(proj_for_resume))
         ))
     } else {
-        Some(format!("{launcher} --conversation {conv_id}"))
+        Some(format!("{launcher} --conversation {quoted_id}"))
     };
 
     let summary_mod = summary
@@ -2013,12 +2088,18 @@ pub fn parse_omp_file(
         }
     }
 
+    let quoted_id = shell_quote(&native_id);
     let resume = project_path
         .as_deref()
-        .map(|p| format!("cd {} && omp --resume {}", format_project_path(p), native_id))
+        .map(|p| {
+            format!(
+                "{} && omp --resume {quoted_id}",
+                shell_cd(&format_project_path(p))
+            )
+        })
         .or_else(|| {
             if full_replace {
-                Some(format!("omp --resume {native_id}"))
+                Some(format!("omp --resume {quoted_id}"))
             } else {
                 None
             }
