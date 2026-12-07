@@ -10,13 +10,15 @@ use serde::Serialize;
 use crate::{build_date_range, floor_char_boundary, format_date, format_project_path};
 
 use super::parsers::{
-    classify_skip_reason, is_harness_plumbing_user_turn, is_noop_assistant_turn,
+    build_session_resume_cmd, classify_skip_reason, is_harness_plumbing_user_turn,
+    is_noop_assistant_turn,
 };
 use super::{
     FtsArgs, FtsMode, Harness, ListArgs, PruneArgs, ReadArgs, SqlArgs, StatsArgs, default_db_path,
 };
 
 pub const SCHEMA_VERSION: &str = "1";
+const RESUME_CMD_VERSION: &str = "2";
 
 pub fn open_write(
     path: &Path,
@@ -151,6 +153,7 @@ fn init_schema(conn: &Connection, fts_mode: FtsMode, tool_result_cap: usize) -> 
                 fts_mode.as_str()
             ));
         }
+        migrate_resume_cmds_if_needed(conn)?;
     } else {
         match fts_mode {
             FtsMode::Flat | FtsMode::Prose => {
@@ -187,13 +190,98 @@ fn init_schema(conn: &Connection, fts_mode: FtsMode, tool_result_cap: usize) -> 
             }
         }
         conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1), ('fts_mode', ?2), ('tool_result_cap', ?3)",
-            rusqlite::params![SCHEMA_VERSION, fts_mode.as_str(), tool_result_cap.to_string()],
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1), ('fts_mode', ?2), ('tool_result_cap', ?3), ('resume_cmd_version', ?4)",
+            rusqlite::params![
+                SCHEMA_VERSION,
+                fts_mode.as_str(),
+                tool_result_cap.to_string(),
+                RESUME_CMD_VERSION
+            ],
         )
         .map_err(|e| format!("Failed to write meta: {e}"))?;
     }
 
     Ok(())
+}
+
+fn is_resume_cmd_migrated(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'resume_cmd_version'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .is_some_and(|v| v == RESUME_CMD_VERSION)
+}
+
+fn safe_resume_cmd(
+    migrated: bool,
+    stored: String,
+    harness: &str,
+    session_id: &str,
+    profile: &str,
+    project_path: &str,
+) -> String {
+    if migrated {
+        return stored;
+    }
+    Harness::from_str_opt(harness)
+        .map(|h| build_session_resume_cmd(h, session_id, profile, project_path))
+        .unwrap_or_default()
+}
+
+fn migrate_resume_cmds_if_needed(conn: &Connection) -> Result<(), String> {
+    if is_resume_cmd_migrated(conn) {
+        return Ok(());
+    }
+    let rows: Vec<(String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT session_id, harness, profile, project_path FROM sessions")
+            .map_err(|e| format!("Failed to scan sessions for resume_cmd migration: {e}"))?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to query sessions for resume_cmd migration: {e}"))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read session row for resume_cmd migration: {e}"))?
+    };
+
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to begin resume_cmd migration: {e}"))?;
+    let res: Result<(), String> = (|| {
+        let mut upd = conn
+            .prepare_cached("UPDATE sessions SET resume_cmd = ?1 WHERE session_id = ?2")
+            .map_err(|e| e.to_string())?;
+        for (sid, harness, profile, proj) in rows {
+            let quoted = Harness::from_str_opt(&harness)
+                .map(|h| build_session_resume_cmd(h, &sid, &profile, &proj))
+                .unwrap_or_default();
+            upd.execute(params![quoted, sid])
+                .map_err(|e| format!("Failed to migrate resume_cmd for {sid}: {e}"))?;
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('resume_cmd_version', ?1)",
+            [RESUME_CMD_VERSION],
+        )
+        .map_err(|e| format!("Failed to record resume_cmd_version: {e}"))?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn
+            .execute_batch("COMMIT")
+            .map_err(|e| format!("Failed to commit resume_cmd migration: {e}")),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 pub fn read_fts_mode(conn: &Connection) -> Result<FtsMode, String> {
@@ -338,16 +426,30 @@ pub fn run_list(args: ListArgs) -> Result<(), String> {
          LIMIT ? OFFSET ?"
     );
 
+    let resume_migrated = is_resume_cmd_migrated(&conn);
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("Failed to prepare list query: {e}"))?;
     let rows = stmt
         .query_map(params_from_iter(query_params.iter()), |r| {
+            let session_id: String = r.get(0)?;
+            let harness: String = r.get(1)?;
+            let profile: String = r.get(2)?;
+            let project_path: String = r.get(3)?;
+            let raw_resume: String = r.get(12)?;
+            let resume_cmd = safe_resume_cmd(
+                resume_migrated,
+                raw_resume,
+                &harness,
+                &session_id,
+                &profile,
+                &project_path,
+            );
             Ok(SessionSummaryRow {
-                session_id: r.get(0)?,
-                harness: r.get(1)?,
-                profile: r.get(2)?,
-                project_path: r.get(3)?,
+                session_id,
+                harness,
+                profile,
+                project_path,
                 git_branch: r.get(4)?,
                 title: r.get(5)?,
                 started_at: r.get(6)?,
@@ -356,7 +458,7 @@ pub fn run_list(args: ListArgs) -> Result<(), String> {
                 is_subagent: r.get::<_, i64>(9)? != 0,
                 parent_session_id: r.get(10)?,
                 preview: r.get(11)?,
-                resume_cmd: r.get(12)?,
+                resume_cmd,
             })
         })
         .map_err(|e| format!("Failed to query sessions: {e}"))?;
@@ -694,7 +796,8 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
             t.tool_name,
             {score_expr} AS score,
             {snippet_expr} AS snippet,
-            s.resume_cmd
+            s.resume_cmd,
+            s.profile
          FROM turns_fts
          JOIN turns t ON t.id = turns_fts.rowid
          JOIN sessions s ON s.session_id = t.session_id
@@ -704,19 +807,36 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
         where_clauses.join(" AND ")
     );
 
+    let resume_migrated = is_resume_cmd_migrated(&conn);
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("FTS5 query error (check MATCH syntax): {e}"))?;
     let verbose = args.verbose;
     let rows = stmt
         .query_map(params_from_iter(params.iter()), |r| {
+            let session_id: String = r.get(0)?;
+            let harness: String = r.get(1)?;
             let raw_proj: String = r.get(2)?;
             let raw_score: f64 = r.get(9)?;
             let raw_snippet: String = r.get(10)?;
             let raw_resume: String = r.get(11)?;
+            let profile: String = r.get(12)?;
+            let resume_cmd = if verbose {
+                let cmd = safe_resume_cmd(
+                    resume_migrated,
+                    raw_resume,
+                    &harness,
+                    &session_id,
+                    &profile,
+                    &raw_proj,
+                );
+                (!cmd.is_empty()).then_some(cmd)
+            } else {
+                None
+            };
             Ok(FtsHit {
-                session_id: r.get(0)?,
-                harness: r.get(1)?,
+                session_id,
+                harness,
                 project_path: format_project_path(&raw_proj),
                 title: r.get(3)?,
                 is_subagent: r.get::<_, i64>(4)? != 0,
@@ -726,11 +846,7 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
                 tool_name: r.get(8)?,
                 score: (raw_score * 100.0).round() / 100.0,
                 snippet: clean_snippet(&raw_snippet, 240),
-                resume_cmd: if verbose && !raw_resume.is_empty() {
-                    Some(raw_resume)
-                } else {
-                    None
-                },
+                resume_cmd,
             })
         })
         .map_err(|e| format!("FTS5 execution error: {e}"))?;
@@ -1000,6 +1116,15 @@ pub fn run_read(args: ReadArgs) -> Result<(), String> {
         });
     }
 
+    let resume_migrated = is_resume_cmd_migrated(&conn);
+    let resume_cmd = safe_resume_cmd(
+        resume_migrated,
+        meta.11,
+        &meta.0,
+        &session_id,
+        &meta.1,
+        &meta.2,
+    );
     let resp = ReadResponse {
         session_id,
         harness: meta.0,
@@ -1013,7 +1138,7 @@ pub fn run_read(args: ReadArgs) -> Result<(), String> {
         is_subagent: meta.8,
         parent_session_id: meta.9,
         source_path: meta.10,
-        resume_cmd: meta.11,
+        resume_cmd,
         turns,
         more,
     };

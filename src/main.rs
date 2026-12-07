@@ -241,7 +241,11 @@ pub(crate) fn format_date(iso_str: &str) -> String {
 pub(crate) fn format_project_path(path: &str) -> String {
     if let Some(home) = dirs::home_dir() {
         let home_str = home.to_string_lossy();
-        if let Some(rest) = path.strip_prefix(home_str.as_ref()) {
+        let home_trimmed = home_str.trim_end_matches('/');
+        if !home_trimmed.is_empty()
+            && let Some(rest) = path.strip_prefix(home_trimmed)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
             return format!("~{rest}");
         }
     }

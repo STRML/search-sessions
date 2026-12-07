@@ -431,7 +431,7 @@ fn commit_chunk(
                         ELSE sessions.preview
                     END,
                     resume_cmd = CASE
-                        WHEN sessions.resume_cmd = '' AND excluded.resume_cmd != '' THEN excluded.resume_cmd
+                        WHEN excluded.resume_cmd != '' THEN excluded.resume_cmd
                         ELSE sessions.resume_cmd
                     END,
                     turn_count = (SELECT COUNT(*) FROM turns WHERE turns.session_id = excluded.session_id)",

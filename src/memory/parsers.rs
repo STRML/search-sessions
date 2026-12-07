@@ -1418,6 +1418,68 @@ pub fn agy_session_id(profile: &str, conv_id: &str) -> String {
     }
 }
 
+/// Build a shell-quoted resume command from persisted session columns (used to migrate
+/// pre-quoting databases and sanitize read-only queries against unmigrated databases).
+pub fn build_session_resume_cmd(
+    harness: Harness,
+    session_id: &str,
+    profile: &str,
+    project_path: &str,
+) -> String {
+    let has_project = !project_path.is_empty() && project_path != "unknown";
+    match harness {
+        Harness::Claude => {
+            if !has_project {
+                return String::new();
+            }
+            let native = session_id.strip_prefix("claude:").unwrap_or(session_id);
+            let target_id = native.split_once('/').map_or(native, |(parent, _)| parent);
+            let cfg_dir = dirs::home_dir()
+                .map(|h| h.join(profile))
+                .unwrap_or_else(|| PathBuf::from(profile));
+            let short = format_project_path(project_path);
+            resume_command(Some(&cfg_dir), &short, target_id)
+        }
+        Harness::Codex => {
+            let native = session_id.strip_prefix("codex:").unwrap_or(session_id);
+            let quoted_id = shell_quote(native);
+            if has_project {
+                format!(
+                    "{} && codex resume {quoted_id}",
+                    shell_cd(&format_project_path(project_path))
+                )
+            } else {
+                format!("codex resume {quoted_id}")
+            }
+        }
+        Harness::Agy => {
+            let conv_id = session_id.rsplit(':').next().unwrap_or(session_id);
+            let launcher = agy_isolated_launcher(profile).unwrap_or("agy");
+            let quoted_id = shell_quote(conv_id);
+            if has_project {
+                format!(
+                    "{} && {launcher} --conversation {quoted_id}",
+                    shell_cd(&format_project_path(project_path))
+                )
+            } else {
+                format!("{launcher} --conversation {quoted_id}")
+            }
+        }
+        Harness::Omp => {
+            let native = session_id.strip_prefix("omp:").unwrap_or(session_id);
+            let quoted_id = shell_quote(native);
+            if has_project {
+                format!(
+                    "{} && omp --resume {quoted_id}",
+                    shell_cd(&format_project_path(project_path))
+                )
+            } else {
+                format!("omp --resume {quoted_id}")
+            }
+        }
+    }
+}
+
 pub fn parse_agy_file(
     path: &Path,
     profile: &str,

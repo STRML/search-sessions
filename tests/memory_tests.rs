@@ -1266,6 +1266,15 @@ fn test_resume_cmd_shell_quoting_prevents_injection_and_preserves_paths() {
         },
     ];
 
+    let mut shells = vec!["sh"];
+    if Command::new("zsh")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        shells.push("zsh");
+    }
+
     let stub_path = format!("{}:/usr/bin:/bin", bin_dir.display());
     for ResumeCase {
         session_id,
@@ -1301,7 +1310,7 @@ fn test_resume_cmd_shell_quoting_prevents_injection_and_preserves_paths() {
             "empty resume_cmd for {session_id}"
         );
 
-        for shell in ["sh", "zsh"] {
+        for &shell in &shells {
             let _ = fs::remove_file(&capture_file);
             let run = Command::new(shell)
                 .arg("-c")
@@ -1365,4 +1374,85 @@ fn test_resume_cmd_shell_quoting_prevents_injection_and_preserves_paths() {
             );
         }
     }
+}
+
+#[test]
+fn test_legacy_unquoted_resume_cmds_sanitized_on_read_and_migrated_on_sync() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = tmp.path().join("home");
+    let sibling_proj = tmp.path().join("home-sibling/o'reilly $(touch $SENTINEL)");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&sibling_proj).unwrap();
+
+    write_agy_profile(
+        &home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-legacy-1",
+        sibling_proj.to_str().unwrap(),
+        "legacy_resume_needle",
+    );
+    let db = tmp.path().join("legacy.sqlite");
+    sync_agy(&home, &db);
+
+    // Simulate a pre-fix DB: remove resume_cmd_version marker and write an unquoted injectable resume_cmd
+    let raw_unquoted = format!(
+        "cd {} && agy-sigint --conversation conv-legacy-1",
+        sibling_proj.display()
+    );
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM meta WHERE key = 'resume_cmd_version'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE sessions SET resume_cmd = ?1 WHERE session_id = 'agy:sigint:conv-legacy-1'",
+            [&raw_unquoted],
+        )
+        .unwrap();
+    }
+
+    let expected_quoted = format!(
+        "cd '{}' && agy-sigint --conversation 'conv-legacy-1'",
+        sibling_proj.to_string_lossy().replace('\'', "'\\''")
+    );
+
+    // 1. Read-only queries (--no-sync) on an unmigrated DB must never return the stale unquoted string,
+    //    and sibling home-prefix paths must not be corrupted into ~-sibling/...
+    let read_out = Command::new(bin())
+        .env("HOME", &home)
+        .args(["read", "--db", db.to_str().unwrap(), "--no-sync", "--json", "agy:sigint:conv-legacy-1"])
+        .output()
+        .unwrap();
+    assert!(read_out.status.success());
+    let read_j: Value = serde_json::from_slice(&read_out.stdout).unwrap();
+    assert_eq!(read_j["resume_cmd"].as_str().unwrap(), expected_quoted);
+
+    let list_out = Command::new(bin())
+        .env("HOME", &home)
+        .args(["list", "--db", db.to_str().unwrap(), "--no-sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_j: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_j["sessions"][0]["resume_cmd"].as_str().unwrap(), expected_quoted);
+
+    let fts_out = Command::new(bin())
+        .env("HOME", &home)
+        .args(["fts", "--db", db.to_str().unwrap(), "--no-sync", "--verbose", "--json", "legacy_resume_needle"])
+        .output()
+        .unwrap();
+    assert!(fts_out.status.success());
+    let fts_j: Value = serde_json::from_slice(&fts_out.stdout).unwrap();
+    assert_eq!(fts_j["hits"][0]["resume_cmd"].as_str().unwrap(), expected_quoted);
+
+    // 2. Running sync (even with unchanged files) migrates stored resume_cmd rows in place
+    sync_agy(&home, &db);
+    let stored_after: String = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT resume_cmd FROM sessions WHERE session_id = 'agy:sigint:conv-legacy-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_after, expected_quoted);
 }
