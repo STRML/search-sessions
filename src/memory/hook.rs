@@ -227,18 +227,20 @@ fn open_hook_db(path: &Path, recall_prompt: Option<&str>) -> Result<Connection, 
     if let Some(prompt) = recall_prompt {
         conn.execute_batch(
             "CREATE VIRTUAL TABLE temp.turns_vocab USING fts5vocab(main, turns_fts, 'row');
-             CREATE TABLE temp.hook_terms (id INTEGER PRIMARY KEY, raw TEXT NOT NULL);
+             CREATE TABLE temp.hook_terms (id INTEGER PRIMARY KEY, raw TEXT NOT NULL, dist_from_end INTEGER NOT NULL);
              CREATE VIRTUAL TABLE temp.hook_tokenizer USING fts5(term, tokenize='porter unicode61');
              CREATE VIRTUAL TABLE temp.hook_tokenizer_vocab USING fts5vocab(temp, hook_tokenizer, 'instance');",
         )
         .map_err(|error| error.to_string())?;
-        let mut terms = query_terms(prompt);
-        terms.sort_unstable();
+        let terms = query_terms(prompt);
+        let term_count = terms.len();
         for (index, term) in terms.into_iter().enumerate() {
             let rowid = i64::try_from(index + 1).map_err(|error| error.to_string())?;
+            let dist_from_end =
+                i64::try_from(term_count - 1 - index).map_err(|error| error.to_string())?;
             conn.execute(
-                "INSERT INTO temp.hook_terms (id, raw) VALUES (?1, ?2)",
-                params![rowid, term],
+                "INSERT INTO temp.hook_terms (id, raw, dist_from_end) VALUES (?1, ?2, ?3)",
+                params![rowid, term, dist_from_end],
             )
             .map_err(|error| error.to_string())?;
             conn.execute(
@@ -295,22 +297,7 @@ fn string_field(value: &Value, keys: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn recall_output(
-    conn: &Connection,
-    current_key: Option<&PathBuf>,
-    current_id: &str,
-) -> Result<Option<String>, String> {
-    let terms = recall_terms(conn)?;
-    if terms.is_empty() {
-        return Ok(None);
-    }
-    let query = terms
-        .iter()
-        .map(|term| quote_fts_term(term))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let rows = search_hook_rows(conn, &query, current_id)?;
-
+fn rows_to_pointers(rows: Vec<HookHit>, current_key: Option<&PathBuf>) -> Vec<Pointer> {
     let mut pointers: Vec<_> = rows
         .into_iter()
         .map(|row| Pointer {
@@ -323,6 +310,52 @@ fn recall_output(
         })
         .collect();
     sort_pointers(&mut pointers);
+    pointers
+}
+
+fn recall_output(
+    conn: &Connection,
+    current_key: Option<&PathBuf>,
+    current_id: &str,
+) -> Result<Option<String>, String> {
+    const ANCHOR_TERMS: usize = 3;
+
+    let terms = recall_terms(conn)?;
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    let anchor_end = terms.len().min(ANCHOR_TERMS);
+    let anchor_query = terms[..anchor_end]
+        .iter()
+        .map(|term| quote_fts_term(term))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut pointers = rows_to_pointers(
+        search_hook_rows(conn, &anchor_query, current_id)?,
+        current_key,
+    );
+
+    if pointers.len() < RECALL_LIMIT && anchor_end < terms.len() {
+        let fallback_query = terms[anchor_end..]
+            .iter()
+            .map(|term| quote_fts_term(term))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let seen: HashSet<_> = pointers
+            .iter()
+            .map(|pointer| pointer.session_id.clone())
+            .collect();
+        let fallback = rows_to_pointers(
+            search_hook_rows(conn, &fallback_query, current_id)?,
+            current_key,
+        );
+        for pointer in fallback {
+            if !seen.contains(&pointer.session_id) {
+                pointers.push(pointer);
+            }
+        }
+    }
+
     pointers.truncate(RECALL_LIMIT);
     Ok(nonempty(format_pointers(&pointers)))
 }
@@ -390,41 +423,77 @@ fn search_hook_rows(
 }
 
 fn query_terms(prompt: &str) -> Vec<String> {
-    prompt
+    let mut seen = HashSet::new();
+    let mut reversed = Vec::new();
+    for term in prompt
         .split(|ch: char| !ch.is_alphanumeric())
         .map(str::to_lowercase)
         .filter(|term| term.chars().count() >= 2 && !STOPWORDS.contains(&term.as_str()))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect()
+        .rev()
+    {
+        if seen.insert(term.clone()) {
+            reversed.push(term);
+        }
+    }
+    reversed.reverse();
+    reversed
 }
 
 fn recall_terms(conn: &Connection) -> Result<Vec<String>, String> {
+    const MAX_RECALL_TERMS: usize = 8;
+
+    struct RecallCandidate {
+        raw: String,
+        normalized: String,
+        doc: i64,
+        effective_doc: f64,
+    }
+
     let mut stmt = conn
         .prepare(
-            "SELECT MIN(source.raw), MAX(frequency.doc) AS doc
+            "SELECT MIN(source.raw), normalized.term, MAX(frequency.doc) AS doc,
+                    MIN(source.dist_from_end) AS dist_from_end
              FROM temp.hook_terms AS source
              JOIN temp.hook_tokenizer_vocab AS normalized ON normalized.doc = source.id
              JOIN temp.turns_vocab AS frequency ON frequency.term = normalized.term
              WHERE frequency.doc BETWEEN 1 AND ?1
-             GROUP BY normalized.term
-             ORDER BY doc, normalized.term",
+             GROUP BY normalized.term",
         )
         .map_err(|error| error.to_string())?;
     let rows = stmt
         .query_map(params![MAX_TERM_DOCS], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            let raw: String = row.get(0)?;
+            let normalized: String = row.get(1)?;
+            let doc: i64 = row.get(2)?;
+            let dist_from_end: i64 = row.get(3)?;
+            let effective_doc = (doc as f64) * (1.0 + 0.5 * (dist_from_end as f64));
+            Ok(RecallCandidate {
+                raw,
+                normalized,
+                doc,
+                effective_doc,
+            })
         })
         .map_err(|error| error.to_string())?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        candidates.push(row.map_err(|error| error.to_string())?);
+    }
+    candidates.sort_by(|left, right| {
+        left.effective_doc
+            .total_cmp(&right.effective_doc)
+            .then_with(|| left.doc.cmp(&right.doc))
+            .then_with(|| left.normalized.cmp(&right.normalized))
+    });
+
     let mut terms = Vec::new();
     let mut postings = 0;
-    for row in rows {
-        let (term, docs) = row.map_err(|error| error.to_string())?;
-        postings += docs;
-        if postings > MAX_RECALL_POSTINGS {
+    for candidate in candidates {
+        postings += candidate.doc;
+        if postings > MAX_RECALL_POSTINGS || terms.len() >= MAX_RECALL_TERMS {
             break;
         }
-        terms.push(term);
+        terms.push(candidate.raw);
     }
     Ok(terms)
 }
@@ -702,6 +771,10 @@ fn redact(input: &str, long_runs: bool) -> String {
         "ghp_",
         "gho_",
         "github_pat_",
+        "glpat-",
+        "npm_",
+        "hf_",
+        "shpat_",
         "xoxb-",
         "xoxp-",
         "xoxa-",
@@ -713,9 +786,26 @@ fn redact(input: &str, long_runs: bool) -> String {
         let mut offset = 0;
         while let Some(found) = lower[offset..].find(prefix) {
             let start = offset + found;
+            let boundary = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
             let end = token_end(&output, start);
-            ranges.push((start, end));
-            offset = end.max(start + prefix.len());
+            let len = end - start;
+            let prefix_matches = if !boundary || end <= start + prefix.len() {
+                false
+            } else if prefix == "eyj" {
+                output[start..end].contains('.') || len >= 12
+            } else if matches!(prefix, "akia" | "aiza") {
+                len >= 12
+            } else {
+                true
+            };
+            if prefix_matches {
+                ranges.push((start, end));
+            }
+            offset = if prefix_matches {
+                end.max(start + prefix.len())
+            } else {
+                start + prefix.len()
+            };
             if offset >= lower.len() {
                 break;
             }
@@ -760,7 +850,11 @@ fn redact(input: &str, long_runs: bool) -> String {
                     .find(|(_, ch)| !ch.is_whitespace())
                     .map(|(index, _)| after + index);
                 if let Some(value_start) = value_start {
-                    ranges.push((value_start, token_end(&output, value_start)));
+                    let value_end = token_end(&output, value_start);
+                    let value = &output[value_start..value_end];
+                    if scheme == "bearer" || looks_credential_like(value) {
+                        ranges.push((value_start, value_end));
+                    }
                 }
             }
             offset = after;
@@ -864,6 +958,18 @@ fn token_end(input: &str, start: usize) -> usize {
         .find(|(_, ch)| ch.is_whitespace())
         .map(|(index, _)| start + index)
         .unwrap_or(input.len())
+}
+
+fn looks_credential_like(value: &str) -> bool {
+    let trimmed = value.trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'']);
+    let len = trimmed.len();
+    let has_digit = trimmed.bytes().any(|byte| byte.is_ascii_digit());
+    let has_token_punct = trimmed
+        .bytes()
+        .any(|byte| matches!(byte, b'.' | b'_' | b'-' | b'+' | b'/' | b'='));
+    let has_upper = trimmed.bytes().any(|byte| byte.is_ascii_uppercase());
+    let has_lower = trimmed.bytes().any(|byte| byte.is_ascii_lowercase());
+    len >= 16 || has_digit || has_token_punct || (len >= 8 && has_upper && has_lower)
 }
 
 fn is_base64_byte(byte: u8) -> bool {
@@ -1077,5 +1183,51 @@ mod tests {
             redact_secrets("see https://example.com/docs for details"),
             "see https://example.com/docs for details"
         );
+    }
+
+    #[test]
+    fn credential_marker_avoids_ordinary_titles_and_catches_new_prefixes() {
+        let ordinary_titles = [
+            "Fix task-runner crash",
+            "ask-answer-required mod",
+            "disk-usage report",
+            "Add risk-score",
+            "Basic auth setup",
+            "token budget for hook",
+            "Configure token budget.",
+            "akiaman and aizabeta and eyjword",
+        ];
+        for title in ordinary_titles {
+            assert!(
+                !super::has_credential_marker(title),
+                "unexpected credential marker in: {title}"
+            );
+            assert_eq!(redact_secrets(title), title);
+        }
+
+        let secret_prefixes = [
+            ["glpat-", "abcdefghij1234567890"].concat(),
+            ["npm_", "abcdefghijklmnop1234"].concat(),
+            ["hf_", "abcdefghij1234567890"].concat(),
+            ["shpat_", "abcdefghij1234567890"].concat(),
+        ];
+        for secret in &secret_prefixes {
+            assert!(
+                super::has_credential_marker(secret),
+                "missed credential marker in: {secret}"
+            );
+            assert!(!redact_secrets(secret).contains(secret));
+        }
+
+        let mixed_basic = ["dXN", "lcj", "pw", "YXNz"].concat();
+        assert!(super::has_credential_marker(&format!(
+            "Basic {mixed_basic}"
+        )));
+    }
+
+    #[test]
+    fn query_terms_preserve_last_occurrence_order() {
+        let terms = super::query_terms("alpha beta alpha gamma");
+        assert_eq!(terms, vec!["beta", "alpha", "gamma"]);
     }
 }
