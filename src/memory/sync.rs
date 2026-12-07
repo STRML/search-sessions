@@ -11,9 +11,9 @@ use crate::claude_config_dirs;
 
 use super::db::{delete_session_turns, open_write};
 use super::parsers::{
-    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, classify_skip_reason,
-    load_agy_summaries, load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file,
-    parse_codex_file, parse_omp_file, valid_agy_conv_id,
+    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, agy_session_id,
+    classify_skip_reason, load_agy_summaries, load_claude_index_meta, mtime_to_ns, parse_agy_file,
+    parse_claude_file, parse_codex_file, parse_omp_file, valid_agy_conv_id,
 };
 use super::{FtsMode, Harness, SyncArgs, default_db_path};
 
@@ -283,6 +283,37 @@ fn agy_profile_for_base(base: &Path) -> String {
     "antigravity-cli".to_string()
 }
 
+/// Resolve an agy child's `parent_session_id` through the parent's watermark in the same profile
+/// (`config_dir`), preserving legacy `agy:<parent>` IDs when the parent was indexed before
+/// isolated-profile namespacing. Falls back to `agy_session_id(profile, parent_conv_id)` when no
+/// watermark exists in this profile or when `parent_conv_id` is not a valid conversation folder id.
+fn resolve_agy_parent_session_id(
+    config_dir: &Path,
+    profile: &str,
+    parent_conv_id: &str,
+    watermarks: &HashMap<String, Watermark>,
+) -> String {
+    if !valid_agy_conv_id(parent_conv_id) {
+        return agy_session_id(profile, parent_conv_id);
+    }
+    let logs = config_dir
+        .join("brain")
+        .join(parent_conv_id)
+        .join(".system_generated")
+        .join("logs");
+    for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
+        let candidate = logs.join(filename);
+        let key = candidate.to_string_lossy();
+        if let Some(wm) = watermarks
+            .get(key.as_ref())
+            .filter(|w| !w.session_id.is_empty())
+        {
+            return wm.session_id.clone();
+        }
+    }
+    agy_session_id(profile, parent_conv_id)
+}
+
 fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>), String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read --file-list {}: {e}", path.display()))?;
@@ -426,6 +457,8 @@ fn commit_chunk(
                         WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at
                         ELSE sessions.updated_at
                     END,
+                    is_subagent = MAX(sessions.is_subagent, excluded.is_subagent),
+                    parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
                     preview = CASE
                         WHEN sessions.preview = '' AND excluded.preview != '' THEN excluded.preview
                         ELSE sessions.preview
@@ -877,8 +910,23 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                     ),
                 }?;
 
-                if let Some(w) = wm.filter(|_| item.harness == Harness::Agy) {
-                    patch.session_id.clone_from(&w.session_id);
+                if item.harness == Harness::Agy {
+                    if let Some(w) = wm {
+                        patch.session_id.clone_from(&w.session_id);
+                    }
+                    if let Some(parent_conv_id) = agy_summaries
+                        .get(&item.config_dir)
+                        .and_then(|m| m.get(&item.native_hint))
+                        .map(|s| s.parent_conversation_id.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        patch.parent_session_id = Some(resolve_agy_parent_session_id(
+                            &item.config_dir,
+                            &item.profile,
+                            parent_conv_id,
+                            &watermarks,
+                        ));
+                    }
                 }
                 if patch.full_replace && patch.skip_reason.is_none() {
                     if let Some(reason) = classify_skip_reason(
@@ -956,4 +1004,91 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         elapsed_ms,
         db_size_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_watermark(session_id: &str) -> Watermark {
+        Watermark {
+            session_id: session_id.to_string(),
+            file_size: 10,
+            mtime_ns: 1,
+            byte_offset: 10,
+            last_seq: 0,
+            skipped: false,
+            skip_reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_agy_parent_prefers_full_over_compact_watermark() {
+        let cfg = Path::new("/tmp/home/.agy-sigint/.gemini/antigravity-cli");
+        let logs = cfg.join("brain/parent-1/.system_generated/logs");
+        let mut wms = HashMap::new();
+        wms.insert(
+            logs.join("transcript.jsonl").to_string_lossy().into_owned(),
+            dummy_watermark("agy:parent-compact-id"),
+        );
+        assert_eq!(
+            resolve_agy_parent_session_id(cfg, ".agy-sigint", "parent-1", &wms),
+            "agy:parent-compact-id"
+        );
+
+        wms.insert(
+            logs.join("transcript_full.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            dummy_watermark("agy:parent-full-id"),
+        );
+        assert_eq!(
+            resolve_agy_parent_session_id(cfg, ".agy-sigint", "parent-1", &wms),
+            "agy:parent-full-id"
+        );
+    }
+
+    #[test]
+    fn resolve_agy_parent_rejects_invalid_and_traversal_conv_ids() {
+        let cfg = Path::new("/tmp/home/.agy-sigint/.gemini/antigravity-cli");
+        let traversal = "../../.gemini/antigravity-cli/brain/parent-1";
+        let mut wms = HashMap::new();
+        // Even if the raw joined path were present in watermarks, invalid conv ids must never be looked up.
+        let joined = cfg
+            .join("brain")
+            .join(traversal)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        wms.insert(
+            joined.to_string_lossy().into_owned(),
+            dummy_watermark("agy:hijacked"),
+        );
+
+        assert_eq!(
+            resolve_agy_parent_session_id(cfg, ".agy-sigint", traversal, &wms),
+            format!("agy:sigint:{traversal}")
+        );
+        assert_eq!(
+            resolve_agy_parent_session_id(cfg, ".agy-sigint", "bad:id", &wms),
+            "agy:sigint:bad:id"
+        );
+    }
+
+    #[test]
+    fn resolve_agy_parent_ignores_other_profile_watermarks() {
+        let default_cfg = Path::new("/tmp/home/.gemini/antigravity-cli");
+        let sigint_cfg = Path::new("/tmp/home/.agy-sigint/.gemini/antigravity-cli");
+        let mut wms = HashMap::new();
+        wms.insert(
+            default_cfg
+                .join("brain/parent-2/.system_generated/logs/transcript_full.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            dummy_watermark("agy:parent-2"),
+        );
+
+        assert_eq!(
+            resolve_agy_parent_session_id(sigint_cfg, ".agy-sigint", "parent-2", &wms),
+            "agy:sigint:parent-2"
+        );
+    }
 }
