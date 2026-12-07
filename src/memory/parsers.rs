@@ -1382,8 +1382,14 @@ pub fn parse_codex_file(
 
 // ─── Agy (Antigravity) Parser ───────────────────────────────────────
 
+/// `~/.agy-sigint` sessions resume through the `agy-sigint` launcher; the default profile through `agy`.
+fn agy_launcher(profile: &str) -> &str {
+    profile.strip_prefix('.').unwrap_or("agy")
+}
+
 pub fn parse_agy_file(
     path: &Path,
+    profile: &str,
     conv_id: &str,
     start_offset: u64,
     start_seq: i64,
@@ -1614,15 +1620,16 @@ pub fn parse_agy_file(
         }
     }
 
+    let launcher = agy_launcher(profile);
     let proj_for_resume = project_path.as_deref().unwrap_or("");
     let resume = if !proj_for_resume.is_empty() {
         Some(format!(
-            "cd {} && agy --conversation {}",
+            "cd {} && {launcher} --conversation {}",
             format_project_path(proj_for_resume),
             conv_id
         ))
     } else {
-        Some(format!("agy --conversation {conv_id}"))
+        Some(format!("{launcher} --conversation {conv_id}"))
     };
 
     let summary_mod = summary
@@ -1632,7 +1639,7 @@ pub fn parse_agy_file(
     Ok(SessionPatch {
         session_id: format!("agy:{conv_id}"),
         harness: Harness::Agy,
-        profile: "antigravity-cli".to_string(),
+        profile: profile.to_string(),
         project_path: project_path.or_else(|| {
             if full_replace {
                 Some("unknown".to_string())

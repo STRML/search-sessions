@@ -718,3 +718,77 @@ fn test_prune_removes_legacy_plumbing_and_preserves_fts_integrity() {
         .unwrap();
     assert_eq!(last_synced, "1000");
 }
+
+fn write_agy_profile(home: &std::path::Path, base_rel: &str, conv: &str, workspace: &str, needle: &str) {
+    let base = home.join(base_rel);
+    let logs = base.join(format!("brain/{conv}/.system_generated/logs"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        logs.join("transcript_full.jsonl"),
+        format!("{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\n{needle}\\n</USER_REQUEST>\"}}\n"),
+    )
+    .unwrap();
+    let conn = Connection::open(base.join("conversation_summaries.db")).unwrap();
+    conn.execute(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, agent_name TEXT, parent_conversation_id TEXT, last_modified_time TEXT)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'T', ?2, '', '', '2026-12-01 10:00:01+00:00')",
+        [conv, &format!("[\"file://{workspace}\"]")],
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_discovers_isolated_agy_profile_homes() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(home, ".gemini/antigravity-cli", "agy-main-1", "/Users/test/main", "main_profile_needle");
+    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "agy-sig-1", "/Users/test/kevin", "sigint_profile_needle");
+    let db = home.join("idx.sqlite");
+
+    let out = Command::new(bin())
+        .env("HOME", home)
+        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let conn = Connection::open(&db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT session_id, profile, project_path, resume_cmd FROM sessions ORDER BY session_id")
+        .unwrap();
+    let rows: Vec<(String, String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "agy:agy-main-1".to_string(),
+                "antigravity-cli".to_string(),
+                "/Users/test/main".to_string(),
+                "cd /Users/test/main && agy --conversation agy-main-1".to_string(),
+            ),
+            (
+                "agy:agy-sig-1".to_string(),
+                ".agy-sigint".to_string(),
+                "/Users/test/kevin".to_string(),
+                "cd /Users/test/kevin && agy-sigint --conversation agy-sig-1".to_string(),
+            ),
+        ]
+    );
+
+    let hit = Command::new(bin())
+        .env("HOME", home)
+        .args(["fts", "--db", db.to_str().unwrap(), "--no-sync", "--json", "sigint_profile_needle"])
+        .output()
+        .unwrap();
+    assert!(hit.status.success(), "fts failed: {}", String::from_utf8_lossy(&hit.stderr));
+    let hj: Value = serde_json::from_slice(&hit.stdout).unwrap();
+    assert_eq!(hj["hits"].as_array().unwrap().len(), 1);
+}
