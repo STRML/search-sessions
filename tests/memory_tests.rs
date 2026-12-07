@@ -100,7 +100,8 @@ fn write_fixture_corpus(root: &TempDir) -> PathBuf {
     .unwrap();
 
     // 2b. Codex guardian_review classifier rollout (must be skipped!)
-    let codex_guardian_file = codex_dir.join("rollout-2026-11-21T12-05-00-codex-guardian-skip.jsonl");
+    let codex_guardian_file =
+        codex_dir.join("rollout-2026-11-21T12-05-00-codex-guardian-skip.jsonl");
     fs::write(
         &codex_guardian_file,
         concat!(
@@ -200,8 +201,11 @@ fn test_all_three_fts_modes_and_cli_surface() {
 
         // Verify FTS5 integrity check passes
         let conn = Connection::open(&db).unwrap();
-        conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')", [])
-            .unwrap_or_else(|e| panic!("FTS5 integrity check failed for {mode}: {e}"));
+        conn.execute(
+            "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+            [],
+        )
+        .unwrap_or_else(|e| panic!("FTS5 integrity check failed for {mode}: {e}"));
 
         // Boilerplate, skill injections, inline reminders, agy metadata, guardian_review,
         // advisor_mirror, and security_scan were skipped
@@ -307,13 +311,7 @@ fn test_all_three_fts_modes_and_cli_surface() {
 
         // Prose search finds agy + claude + codex
         let fts_out = Command::new(bin())
-            .args([
-                "fts",
-                "--db",
-                db.to_str().unwrap(),
-                "--json",
-                "LongMemEval",
-            ])
+            .args(["fts", "--db", db.to_str().unwrap(), "--json", "LongMemEval"])
             .output()
             .unwrap();
         assert!(fts_out.status.success());
@@ -361,7 +359,13 @@ fn test_all_three_fts_modes_and_cli_surface() {
         assert!(stats_json["by_role"][0].get("content_bytes").is_none());
 
         let stats_det = Command::new(bin())
-            .args(["stats", "--db", db.to_str().unwrap(), "--detailed", "--json"])
+            .args([
+                "stats",
+                "--db",
+                db.to_str().unwrap(),
+                "--detailed",
+                "--json",
+            ])
             .output()
             .unwrap();
         assert!(stats_det.status.success());
@@ -391,7 +395,13 @@ fn test_all_three_fts_modes_and_cli_surface() {
 
         // Read by bare native session ID works
         let read_out = Command::new(bin())
-            .args(["read", "--db", db.to_str().unwrap(), "--json", "codex-uuid-2"])
+            .args([
+                "read",
+                "--db",
+                db.to_str().unwrap(),
+                "--json",
+                "codex-uuid-2",
+            ])
             .output()
             .unwrap();
         assert!(read_out.status.success());
@@ -417,12 +427,7 @@ fn test_all_three_fts_modes_and_cli_surface() {
 
         // SQL rejects writes
         let sql_bad = Command::new(bin())
-            .args([
-                "sql",
-                "--db",
-                db.to_str().unwrap(),
-                "DELETE FROM sessions",
-            ])
+            .args(["sql", "--db", db.to_str().unwrap(), "DELETE FROM sessions"])
             .output()
             .unwrap();
         assert!(!sql_bad.status.success());
@@ -484,9 +489,9 @@ fn test_incremental_append_and_truncate_resync() {
     }
 
     // Append one new turn to agy transcript
-    let agy_file = tmp
-        .path()
-        .join(".gemini/antigravity-cli/brain/agy-conv-3/.system_generated/logs/transcript_full.jsonl");
+    let agy_file = tmp.path().join(
+        ".gemini/antigravity-cli/brain/agy-conv-3/.system_generated/logs/transcript_full.jsonl",
+    );
     {
         let mut f = OpenOptions::new().append(true).open(&agy_file).unwrap();
         writeln!(
@@ -567,8 +572,11 @@ fn test_incremental_append_and_truncate_resync() {
     assert!(out4.status.success());
 
     let conn = Connection::open(&db).unwrap();
-    conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')", [])
-        .expect("FTS5 integrity check failed after truncate/resync");
+    conn.execute(
+        "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+        [],
+    )
+    .expect("FTS5 integrity check failed after truncate/resync");
 
     let old_hit = Command::new(bin())
         .args([
@@ -712,14 +720,22 @@ fn test_prune_removes_legacy_plumbing_and_preserves_fts_integrity() {
     assert!(zero_sync.status.success());
     let last_synced: String = Connection::open(&db)
         .unwrap()
-        .query_row("SELECT value FROM meta WHERE key = 'last_synced_at'", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'last_synced_at'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(last_synced, "1000");
 }
 
-fn write_agy_profile(home: &std::path::Path, base_rel: &str, conv: &str, workspace: &str, needle: &str) {
+fn write_agy_profile(
+    home: &std::path::Path,
+    base_rel: &str,
+    conv: &str,
+    workspace: &str,
+    needle: &str,
+) {
     let base = home.join(base_rel);
     let logs = base.join(format!("brain/{conv}/.system_generated/logs"));
     fs::create_dir_all(&logs).unwrap();
@@ -753,41 +769,107 @@ fn agy_rows(db: &std::path::Path) -> Vec<(String, String, String, String)> {
 }
 
 fn row(id: &str, profile: &str, project: &str, resume: &str) -> (String, String, String, String) {
-    (id.to_string(), profile.to_string(), project.to_string(), resume.to_string())
+    (
+        id.to_string(),
+        profile.to_string(),
+        project.to_string(),
+        resume.to_string(),
+    )
 }
 
 #[test]
 fn test_discovers_isolated_agy_profile_homes() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
-    write_agy_profile(home, ".gemini/antigravity-cli", "conv-1", "/Users/test/main", "main_profile_needle");
-    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-1", "/Users/test/kevin", "sigint_profile_needle");
-    write_agy_profile(home, ".agy-$(touch pwned)/.gemini/antigravity-cli", "conv-2", "/Users/test/evil", "evil_profile_needle");
-    write_agy_profile(home, "agy-nodot/.gemini/antigravity-cli", "conv-1", "/Users/test/nodot", "nodot_profile_needle");
+    write_agy_profile(
+        home,
+        ".gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/main",
+        "main_profile_needle",
+    );
+    write_agy_profile(
+        home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/kevin",
+        "sigint_profile_needle",
+    );
+    write_agy_profile(
+        home,
+        ".agy-$(touch pwned)/.gemini/antigravity-cli",
+        "conv-2",
+        "/Users/test/evil",
+        "evil_profile_needle",
+    );
+    write_agy_profile(
+        home,
+        "agy-nodot/.gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/nodot",
+        "nodot_profile_needle",
+    );
     let db = home.join("idx.sqlite");
 
     let out = Command::new(bin())
         .env("HOME", home)
-        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--harness",
+            "agy",
+            "--json",
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     assert_eq!(
         agy_rows(&db),
         vec![
-            row("agy:conv-1", "antigravity-cli", "/Users/test/main", "cd '/Users/test/main' && agy --conversation 'conv-1'"),
-            row("agy:sigint:conv-1", ".agy-sigint", "/Users/test/kevin", "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-1'"),
+            row(
+                "agy:conv-1",
+                "antigravity-cli",
+                "/Users/test/main",
+                "cd '/Users/test/main' && agy --conversation 'conv-1'"
+            ),
+            row(
+                "agy:sigint:conv-1",
+                ".agy-sigint",
+                "/Users/test/kevin",
+                "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-1'"
+            ),
         ]
     );
 
-    for (needle, hits) in [("sigint_profile_needle", 1), ("main_profile_needle", 1), ("evil_profile_needle", 0), ("nodot_profile_needle", 0)] {
+    for (needle, hits) in [
+        ("sigint_profile_needle", 1),
+        ("main_profile_needle", 1),
+        ("evil_profile_needle", 0),
+        ("nodot_profile_needle", 0),
+    ] {
         let out = Command::new(bin())
             .env("HOME", home)
-            .args(["fts", "--db", db.to_str().unwrap(), "--no-sync", "--json", needle])
+            .args([
+                "fts",
+                "--db",
+                db.to_str().unwrap(),
+                "--no-sync",
+                "--json",
+                needle,
+            ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "fts failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "fts failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let j: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(j["hits"].as_array().unwrap().len(), hits, "{needle}");
     }
@@ -798,27 +880,47 @@ fn sessions_matching(db: &std::path::Path, needle: &str) -> Vec<String> {
     let mut stmt = conn
         .prepare("SELECT DISTINCT t.session_id FROM turns_fts JOIN turns t ON t.id = turns_fts.rowid WHERE turns_fts MATCH ?1 ORDER BY 1")
         .unwrap();
-    stmt.query_map([needle], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    stmt.query_map([needle], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
 }
 
 fn sync_agy(home: &std::path::Path, db: &std::path::Path) {
     let out = Command::new(bin())
         .env("HOME", home)
-        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--harness",
+            "agy",
+            "--json",
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn index_under_legacy_id(db: &std::path::Path, from: &str, to: &str) {
     let conn = Connection::open(db).unwrap();
     for table in ["turns", "sync_watermarks", "sessions"] {
-        conn.execute(&format!("UPDATE {table} SET session_id = ?2 WHERE session_id = ?1"), [from, to]).unwrap();
+        conn.execute(
+            &format!("UPDATE {table} SET session_id = ?2 WHERE session_id = ?1"),
+            [from, to],
+        )
+        .unwrap();
     }
 }
 
 fn append_agy_turn(home: &std::path::Path, base_rel: &str, conv: &str, needle: &str) {
-    let path = home.join(base_rel).join(format!("brain/{conv}/.system_generated/logs/transcript_full.jsonl"));
+    let path = home.join(base_rel).join(format!(
+        "brain/{conv}/.system_generated/logs/transcript_full.jsonl"
+    ));
     let mut text = fs::read_to_string(&path).unwrap();
     text.push_str(&format!("{{\"step_index\":1,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-02T10:00:00Z\",\"content\":\"<USER_REQUEST>\\n{needle}\\n</USER_REQUEST>\"}}\n"));
     fs::write(&path, text).unwrap();
@@ -828,26 +930,51 @@ fn append_agy_turn(home: &std::path::Path, base_rel: &str, conv: &str, needle: &
 fn test_indexed_agy_file_keeps_its_session_id() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
-    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-7", "/Users/test/kevin", "first_needle");
+    write_agy_profile(
+        home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-7",
+        "/Users/test/kevin",
+        "first_needle",
+    );
     let db = home.join("idx.sqlite");
     sync_agy(home, &db);
     index_under_legacy_id(&db, "agy:sigint:conv-7", "agy:conv-7");
 
-    append_agy_turn(home, ".agy-sigint/.gemini/antigravity-cli", "conv-7", "appended_needle");
+    append_agy_turn(
+        home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-7",
+        "appended_needle",
+    );
     sync_agy(home, &db);
     assert_eq!(
         agy_rows(&db),
-        vec![row("agy:conv-7", ".agy-sigint", "/Users/test/kevin", "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-7'")]
+        vec![row(
+            "agy:conv-7",
+            ".agy-sigint",
+            "/Users/test/kevin",
+            "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-7'"
+        )]
     );
     assert_eq!(sessions_matching(&db, "first_needle"), vec!["agy:conv-7"]);
-    assert_eq!(sessions_matching(&db, "appended_needle"), vec!["agy:conv-7"]);
+    assert_eq!(
+        sessions_matching(&db, "appended_needle"),
+        vec!["agy:conv-7"]
+    );
 }
 
 #[test]
 fn test_agy_conversation_folder_with_colon_is_not_indexed() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
-    write_agy_profile(home, ".gemini/antigravity-cli", "sigint:conv-1", "/Users/test/main", "colon_needle");
+    write_agy_profile(
+        home,
+        ".gemini/antigravity-cli",
+        "sigint:conv-1",
+        "/Users/test/main",
+        "colon_needle",
+    );
     let db = home.join("idx.sqlite");
     sync_agy(home, &db);
     assert!(agy_rows(&db).is_empty());
@@ -857,22 +984,48 @@ fn test_agy_conversation_folder_with_colon_is_not_indexed() {
 fn test_file_list_label_cannot_override_agy_profile_from_path() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
-    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-8", "/Users/test/kevin", "label_needle");
+    write_agy_profile(
+        home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-8",
+        "/Users/test/kevin",
+        "label_needle",
+    );
     let transcript = home.join(".agy-sigint/.gemini/antigravity-cli/brain/conv-8/.system_generated/logs/transcript_full.jsonl");
     let list = home.join("files.tsv");
-    fs::write(&list, format!("agy\tantigravity-cli\t{}\n", transcript.display())).unwrap();
+    fs::write(
+        &list,
+        format!("agy\tantigravity-cli\t{}\n", transcript.display()),
+    )
+    .unwrap();
     let db = home.join("idx.sqlite");
 
     let out = Command::new(bin())
         .env("HOME", home)
-        .args(["sync", "--db", db.to_str().unwrap(), "--json", "--file-list", list.to_str().unwrap()])
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "--file-list",
+            list.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     sync_agy(home, &db);
     assert_eq!(
         agy_rows(&db),
-        vec![row("agy:sigint:conv-8", ".agy-sigint", "/Users/test/kevin", "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-8'")]
+        vec![row(
+            "agy:sigint:conv-8",
+            ".agy-sigint",
+            "/Users/test/kevin",
+            "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-8'"
+        )]
     );
 }
 
@@ -1252,10 +1405,27 @@ fn run_hook_bounded(
     let elapsed = started.elapsed();
     drop(held_stdin);
     let mut stdout = Vec::new();
-    child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
     let mut stderr = Vec::new();
-    child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
-    (std::process::Output { status, stdout, stderr }, elapsed)
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .unwrap();
+    (
+        std::process::Output {
+            status,
+            stdout,
+            stderr,
+        },
+        elapsed,
+    )
 }
 
 fn run_hook_bytes(
@@ -2153,12 +2323,24 @@ fn hook_e2e_recall_cue_is_checked_before_database_and_filesystem() {
         "cuecontrolneedle answer",
     );
     let fifo = home.path().join("blocking.sqlite");
-    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     let timed = |prompt: &str| {
         let payload = serde_json::json!({
             "session_id":"claude:current", "cwd":hook_cwd(&home), "hookEventName":"UserPromptSubmit", "prompt":prompt
         });
-        run_hook_bounded(&home, "claude", &fifo, payload.to_string().as_bytes(), false)
+        run_hook_bounded(
+            &home,
+            "claude",
+            &fifo,
+            payload.to_string().as_bytes(),
+            false,
+        )
     };
     let (no_cue, no_cue_elapsed) = timed("cuecontrolneedle answer");
     assert!(no_cue.status.success());
@@ -2203,7 +2385,11 @@ fn hook_text(stdout: &[u8], harness: &str) -> String {
 fn last_synced_at(db: &std::path::Path) -> Option<String> {
     Connection::open(db)
         .unwrap()
-        .query_row("SELECT value FROM meta WHERE key = 'last_synced_at'", [], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'last_synced_at'",
+            [],
+            |r| r.get(0),
+        )
         .ok()
 }
 
@@ -2211,7 +2397,13 @@ fn last_synced_at(db: &std::path::Path) -> Option<String> {
 fn test_restricted_sync_leaves_freshness_stamp_alone() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
-    write_agy_profile(home, ".gemini/antigravity-cli", "conv-1", "/Users/test/main", "fresh_needle");
+    write_agy_profile(
+        home,
+        ".gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/main",
+        "fresh_needle",
+    );
     let db = home.join("idx.sqlite");
     let sync = |extra: &[&str]| {
         let out = Command::new(bin())
@@ -2220,11 +2412,19 @@ fn test_restricted_sync_leaves_freshness_stamp_alone() {
             .args(extra)
             .output()
             .unwrap();
-        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "sync failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
 
     sync(&["--harness", "agy"]);
-    assert_eq!(sessions_matching(&db, "fresh_needle").len(), 1, "the restricted sync indexed the file");
+    assert_eq!(
+        sessions_matching(&db, "fresh_needle").len(),
+        1,
+        "the restricted sync indexed the file"
+    );
     assert_eq!(last_synced_at(&db), None);
 
     sync(&["--since-days", "3650"]);
@@ -2629,10 +2829,7 @@ fn test_resume_cmd_shell_quoting_prevents_injection_and_preserves_paths() {
         let resume_cmd = j["resume_cmd"]
             .as_str()
             .unwrap_or_else(|| panic!("missing resume_cmd for {session_id}: {j}"));
-        assert!(
-            !resume_cmd.is_empty(),
-            "empty resume_cmd for {session_id}"
-        );
+        assert!(!resume_cmd.is_empty(), "empty resume_cmd for {session_id}");
 
         for &shell in &shells {
             let _ = fs::remove_file(&capture_file);
@@ -2747,7 +2944,14 @@ fn test_legacy_unquoted_resume_cmds_sanitized_on_read_and_migrated_on_sync() {
     //    and sibling home-prefix paths must not be corrupted into ~-sibling/...
     let read_out = Command::new(bin())
         .env("HOME", &home)
-        .args(["read", "--db", db.to_str().unwrap(), "--no-sync", "--json", "agy:sigint:conv-legacy-1"])
+        .args([
+            "read",
+            "--db",
+            db.to_str().unwrap(),
+            "--no-sync",
+            "--json",
+            "agy:sigint:conv-legacy-1",
+        ])
         .output()
         .unwrap();
     assert!(read_out.status.success());
@@ -2761,16 +2965,30 @@ fn test_legacy_unquoted_resume_cmds_sanitized_on_read_and_migrated_on_sync() {
         .unwrap();
     assert!(list_out.status.success());
     let list_j: Value = serde_json::from_slice(&list_out.stdout).unwrap();
-    assert_eq!(list_j["sessions"][0]["resume_cmd"].as_str().unwrap(), expected_quoted);
+    assert_eq!(
+        list_j["sessions"][0]["resume_cmd"].as_str().unwrap(),
+        expected_quoted
+    );
 
     let fts_out = Command::new(bin())
         .env("HOME", &home)
-        .args(["fts", "--db", db.to_str().unwrap(), "--no-sync", "--verbose", "--json", "legacy_resume_needle"])
+        .args([
+            "fts",
+            "--db",
+            db.to_str().unwrap(),
+            "--no-sync",
+            "--verbose",
+            "--json",
+            "legacy_resume_needle",
+        ])
         .output()
         .unwrap();
     assert!(fts_out.status.success());
     let fts_j: Value = serde_json::from_slice(&fts_out.stdout).unwrap();
-    assert_eq!(fts_j["hits"][0]["resume_cmd"].as_str().unwrap(), expected_quoted);
+    assert_eq!(
+        fts_j["hits"][0]["resume_cmd"].as_str().unwrap(),
+        expected_quoted
+    );
 
     // 2. Running sync (even with unchanged files) migrates stored resume_cmd rows in place
     sync_agy(&home, &db);
@@ -2835,7 +3053,10 @@ fn test_legacy_unquoted_resume_cmds_sanitized_on_read_and_migrated_on_sync() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(lit_cmd, "cd 'unknown' && agy --conversation 'conv-lit-unknown'");
+    assert_eq!(
+        lit_cmd,
+        "cd 'unknown' && agy --conversation 'conv-lit-unknown'"
+    );
     assert_eq!(missing_cmd, "agy --conversation 'conv-missing-proj'");
 }
 
@@ -2888,21 +3109,67 @@ fn test_agy_child_resolves_legacy_watermarked_parent() {
     let db = home.join("idx.sqlite");
 
     // Parent indexed via transcript_full.jsonl and another via compact transcript.jsonl
-    write_agy_conv(home, sigint, "parent-1", "transcript_full.jsonl", "/Users/test/kevin", "", "parent_full_needle");
-    write_agy_conv(home, sigint, "parent-compact", "transcript.jsonl", "/Users/test/kevin", "", "parent_compact_needle");
+    write_agy_conv(
+        home,
+        sigint,
+        "parent-1",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "",
+        "parent_full_needle",
+    );
+    write_agy_conv(
+        home,
+        sigint,
+        "parent-compact",
+        "transcript.jsonl",
+        "/Users/test/kevin",
+        "",
+        "parent_compact_needle",
+    );
     sync_agy(home, &db);
     index_under_legacy_id(&db, "agy:sigint:parent-1", "agy:parent-1");
     index_under_legacy_id(&db, "agy:sigint:parent-compact", "agy:parent-compact");
 
     // Add children referencing those legacy-indexed parents
-    write_agy_conv(home, sigint, "child-1", "transcript_full.jsonl", "/Users/test/kevin", "parent-1", "child_full_needle");
-    write_agy_conv(home, sigint, "child-compact", "transcript_full.jsonl", "/Users/test/kevin", "parent-compact", "child_compact_needle");
+    write_agy_conv(
+        home,
+        sigint,
+        "child-1",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "parent-1",
+        "child_full_needle",
+    );
+    write_agy_conv(
+        home,
+        sigint,
+        "child-compact",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "parent-compact",
+        "child_compact_needle",
+    );
     // Add a child whose summary initially has no parent, then gains one on re-sync
-    write_agy_conv(home, sigint, "child-late", "transcript_full.jsonl", "/Users/test/kevin", "", "child_late_first");
+    write_agy_conv(
+        home,
+        sigint,
+        "child-late",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "",
+        "child_late_first",
+    );
     sync_agy(home, &db);
 
-    assert_eq!(agy_subagent_row(&db, "agy:sigint:child-1"), (1, Some("agy:parent-1".to_string())));
-    assert_eq!(agy_subagent_row(&db, "agy:sigint:child-compact"), (1, Some("agy:parent-compact".to_string())));
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-1"),
+        (1, Some("agy:parent-1".to_string()))
+    );
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-compact"),
+        (1, Some("agy:parent-compact".to_string()))
+    );
     assert_eq!(agy_subagent_row(&db, "agy:sigint:child-late"), (0, None));
 
     // Now populate parent_conversation_id for child-late and append a turn so it re-syncs
@@ -2916,15 +3183,29 @@ fn test_agy_child_resolves_legacy_watermarked_parent() {
     }
     append_agy_turn(home, sigint, "child-late", "child_late_second");
     sync_agy(home, &db);
-    assert_eq!(agy_subagent_row(&db, "agy:sigint:child-late"), (1, Some("agy:parent-1".to_string())));
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-late"),
+        (1, Some("agy:parent-1".to_string()))
+    );
 
     // Verify CLI list --include-subagents --json exposes resolved parent_session_id
     let list_out = Command::new(bin())
         .env("HOME", home)
-        .args(["list", "--db", db.to_str().unwrap(), "--no-sync", "--include-subagents", "--json"])
+        .args([
+            "list",
+            "--db",
+            db.to_str().unwrap(),
+            "--no-sync",
+            "--include-subagents",
+            "--json",
+        ])
         .output()
         .unwrap();
-    assert!(list_out.status.success(), "list failed: {}", String::from_utf8_lossy(&list_out.stderr));
+    assert!(
+        list_out.status.success(),
+        "list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
     let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
     let sessions = list_json["sessions"].as_array().unwrap();
     let find_parent = |sid: &str| {
@@ -2934,17 +3215,37 @@ fn test_agy_child_resolves_legacy_watermarked_parent() {
             .and_then(|s| s["parent_session_id"].as_str())
             .map(str::to_string)
     };
-    assert_eq!(find_parent("agy:sigint:child-1").as_deref(), Some("agy:parent-1"));
-    assert_eq!(find_parent("agy:sigint:child-compact").as_deref(), Some("agy:parent-compact"));
-    assert_eq!(find_parent("agy:sigint:child-late").as_deref(), Some("agy:parent-1"));
+    assert_eq!(
+        find_parent("agy:sigint:child-1").as_deref(),
+        Some("agy:parent-1")
+    );
+    assert_eq!(
+        find_parent("agy:sigint:child-compact").as_deref(),
+        Some("agy:parent-compact")
+    );
+    assert_eq!(
+        find_parent("agy:sigint:child-late").as_deref(),
+        Some("agy:parent-1")
+    );
 
     // Verify CLI read --json exposes resolved parent_session_id
     let read_out = Command::new(bin())
         .env("HOME", home)
-        .args(["read", "--db", db.to_str().unwrap(), "--no-sync", "--json", "agy:sigint:child-1"])
+        .args([
+            "read",
+            "--db",
+            db.to_str().unwrap(),
+            "--no-sync",
+            "--json",
+            "agy:sigint:child-1",
+        ])
         .output()
         .unwrap();
-    assert!(read_out.status.success(), "read failed: {}", String::from_utf8_lossy(&read_out.stderr));
+    assert!(
+        read_out.status.success(),
+        "read failed: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
     let read_json: Value = serde_json::from_slice(&read_out.stdout).unwrap();
     assert_eq!(read_json["is_subagent"], true);
     assert_eq!(read_json["parent_session_id"], "agy:parent-1");
@@ -2964,13 +3265,41 @@ fn test_agy_child_resolves_legacy_watermarked_parent() {
 
     // When transcript_full.jsonl is deleted leaving transcript.jsonl (indexed under the namespaced id),
     // a new child must resolve to the active compact transcript's id instead of the stale full watermark.
-    write_agy_conv(home, sigint, "parent-swap", "transcript_full.jsonl", "/Users/test/kevin", "", "swap_full");
+    write_agy_conv(
+        home,
+        sigint,
+        "parent-swap",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "",
+        "swap_full",
+    );
     sync_agy(home, &db);
     index_under_legacy_id(&db, "agy:sigint:parent-swap", "agy:parent-swap");
-    fs::remove_file(home.join(sigint).join("brain/parent-swap/.system_generated/logs/transcript_full.jsonl")).unwrap();
-    write_agy_conv(home, sigint, "parent-swap", "transcript.jsonl", "/Users/test/kevin", "", "swap_compact");
+    fs::remove_file(
+        home.join(sigint)
+            .join("brain/parent-swap/.system_generated/logs/transcript_full.jsonl"),
+    )
+    .unwrap();
+    write_agy_conv(
+        home,
+        sigint,
+        "parent-swap",
+        "transcript.jsonl",
+        "/Users/test/kevin",
+        "",
+        "swap_compact",
+    );
     sync_agy(home, &db);
-    write_agy_conv(home, sigint, "child-swap", "transcript_full.jsonl", "/Users/test/kevin", "parent-swap", "swap_child");
+    write_agy_conv(
+        home,
+        sigint,
+        "child-swap",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "parent-swap",
+        "swap_child",
+    );
     sync_agy(home, &db);
     assert_eq!(
         agy_subagent_row(&db, "agy:sigint:child-swap"),
@@ -2987,13 +3316,37 @@ fn test_default_profile_parent_does_not_hijack_isolated_profile_child() {
     let db = home.join("idx.sqlite");
 
     // Index parent-2 in the DEFAULT profile so agy:parent-2 exists in DB
-    write_agy_conv(home, default_base, "parent-2", "transcript_full.jsonl", "/Users/test/main", "", "default_parent2_needle");
+    write_agy_conv(
+        home,
+        default_base,
+        "parent-2",
+        "transcript_full.jsonl",
+        "/Users/test/main",
+        "",
+        "default_parent2_needle",
+    );
     sync_agy(home, &db);
     assert_eq!(agy_subagent_row(&db, "agy:parent-2"), (0, None));
 
     // Now add brand-new parent-2 and child-2 in .agy-sigint
-    write_agy_conv(home, sigint, "parent-2", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_parent2_needle");
-    write_agy_conv(home, sigint, "child-2", "transcript_full.jsonl", "/Users/test/kevin", "parent-2", "sigint_child2_needle");
+    write_agy_conv(
+        home,
+        sigint,
+        "parent-2",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "",
+        "sigint_parent2_needle",
+    );
+    write_agy_conv(
+        home,
+        sigint,
+        "child-2",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "parent-2",
+        "sigint_child2_needle",
+    );
     sync_agy(home, &db);
 
     assert_eq!(
@@ -3003,16 +3356,30 @@ fn test_default_profile_parent_does_not_hijack_isolated_profile_child() {
 
     let read_out = Command::new(bin())
         .env("HOME", home)
-        .args(["read", "--db", db.to_str().unwrap(), "--no-sync", "--json", "agy:sigint:child-2"])
+        .args([
+            "read",
+            "--db",
+            db.to_str().unwrap(),
+            "--no-sync",
+            "--json",
+            "agy:sigint:child-2",
+        ])
         .output()
         .unwrap();
-    assert!(read_out.status.success(), "read failed: {}", String::from_utf8_lossy(&read_out.stderr));
+    assert!(
+        read_out.status.success(),
+        "read failed: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
     let read_json: Value = serde_json::from_slice(&read_out.stdout).unwrap();
     assert_eq!(read_json["is_subagent"], true);
     assert_eq!(read_json["parent_session_id"], "agy:sigint:parent-2");
 }
 
-fn watermark_tuple(db: &std::path::Path, source_path: &std::path::Path) -> (i64, i64, i64, i64, i64) {
+fn watermark_tuple(
+    db: &std::path::Path,
+    source_path: &std::path::Path,
+) -> (i64, i64, i64, i64, i64) {
     let conn = Connection::open(db).unwrap();
     conn.query_row(
         "SELECT file_size, mtime_ns, byte_offset, last_seq, skipped
@@ -3035,8 +3402,11 @@ fn turn_count_for(db: &std::path::Path, session_id: &str) -> i64 {
 
 fn assert_fts_integrity(db: &std::path::Path) {
     let conn = Connection::open(db).unwrap();
-    conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')", [])
-        .expect("FTS5 integrity-check failed");
+    conn.execute(
+        "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+        [],
+    )
+    .expect("FTS5 integrity-check failed");
 }
 
 #[test]
@@ -3075,9 +3445,9 @@ fn test_refuses_full_replace_on_shrunk_malformed_transcript() {
     let claude_file = tmp
         .path()
         .join(".claude/projects/-Users-test-myapp/sess-claude-1.jsonl");
-    let agy_file = tmp
-        .path()
-        .join(".gemini/antigravity-cli/brain/agy-conv-3/.system_generated/logs/transcript_full.jsonl");
+    let agy_file = tmp.path().join(
+        ".gemini/antigravity-cli/brain/agy-conv-3/.system_generated/logs/transcript_full.jsonl",
+    );
     let codex_file = tmp
         .path()
         .join(".codex/sessions/2026/11/21/rollout-2026-11-21T12-00-00-codex-uuid-2.jsonl");
@@ -3111,12 +3481,27 @@ fn test_refuses_full_replace_on_shrunk_malformed_transcript() {
     .unwrap();
 
     let j1 = run_sync();
-    assert_eq!(j1["files_errored"], 1, "shrunk malformed claude file must be refused");
-    assert_eq!(j1["files_synced"], 0, "refused file must not count as synced");
-    assert_eq!(j1["files_skipped_noise"], 0, "malformed shrink must not flip session to skipped");
+    assert_eq!(
+        j1["files_errored"], 1,
+        "shrunk malformed claude file must be refused"
+    );
+    assert_eq!(
+        j1["files_synced"], 0,
+        "refused file must not count as synced"
+    );
+    assert_eq!(
+        j1["files_skipped_noise"], 0,
+        "malformed shrink must not flip session to skipped"
+    );
     assert_eq!(j1["files_skipped_unchanged"], 7);
-    assert_eq!(turn_count_for(&db, "claude:sess-claude-1"), claude_turns_before);
-    assert_eq!(sessions_matching(&db, "SQLSTATE_NEEDLE_778899"), vec!["claude:sess-claude-1"]);
+    assert_eq!(
+        turn_count_for(&db, "claude:sess-claude-1"),
+        claude_turns_before
+    );
+    assert_eq!(
+        sessions_matching(&db, "SQLSTATE_NEEDLE_778899"),
+        vec!["claude:sess-claude-1"]
+    );
     assert_eq!(watermark_tuple(&db, &claude_file), claude_wm_before);
     assert_fts_integrity(&db);
 
@@ -3142,7 +3527,10 @@ fn test_refuses_full_replace_on_shrunk_malformed_transcript() {
     assert_eq!(j1_ok["turns_added"], 1);
     assert_eq!(turn_count_for(&db, "claude:sess-claude-1"), 1);
     assert!(sessions_matching(&db, "SQLSTATE_NEEDLE_778899").is_empty());
-    assert_eq!(sessions_matching(&db, "repaired_claude_needle_9001"), vec!["claude:sess-claude-1"]);
+    assert_eq!(
+        sessions_matching(&db, "repaired_claude_needle_9001"),
+        vec!["claude:sess-claude-1"]
+    );
     assert_fts_integrity(&db);
 
     // 2. Shrink Agy file with a truncated JSON line (no trailing newline),
@@ -3176,15 +3564,30 @@ fn test_refuses_full_replace_on_shrunk_malformed_transcript() {
     .unwrap();
 
     let j2 = run_sync();
-    assert_eq!(j2["files_errored"], 3, "agy, codex, and omp malformed shrinks must all be refused");
+    assert_eq!(
+        j2["files_errored"], 3,
+        "agy, codex, and omp malformed shrinks must all be refused"
+    );
     assert_eq!(j2["files_synced"], 0);
     assert_eq!(j2["files_skipped_unchanged"], 5);
     assert_eq!(turn_count_for(&db, "agy:agy-conv-3"), agy_turns_before);
-    assert_eq!(turn_count_for(&db, "codex:codex-uuid-2"), codex_turns_before);
+    assert_eq!(
+        turn_count_for(&db, "codex:codex-uuid-2"),
+        codex_turns_before
+    );
     assert_eq!(turn_count_for(&db, "omp:omp-uuid-4"), omp_turns_before);
-    assert_eq!(sessions_matching(&db, "LongMemEval"), vec!["agy:agy-conv-3"]);
-    assert_eq!(sessions_matching(&db, "codex_tool_needle_42"), vec!["codex:codex-uuid-2"]);
-    assert_eq!(sessions_matching(&db, "omp_unique_audit_token"), vec!["omp:omp-uuid-4"]);
+    assert_eq!(
+        sessions_matching(&db, "LongMemEval"),
+        vec!["agy:agy-conv-3"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "codex_tool_needle_42"),
+        vec!["codex:codex-uuid-2"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "omp_unique_audit_token"),
+        vec!["omp:omp-uuid-4"]
+    );
     assert!(sessions_matching(&db, "partial_agy_never_index").is_empty());
     assert!(sessions_matching(&db, "partial_codex_never_index").is_empty());
     assert!(sessions_matching(&db, "partial_omp_never_index").is_empty());
@@ -3220,9 +3623,18 @@ fn test_refuses_full_replace_on_shrunk_malformed_transcript() {
     assert_eq!(j2_ok["files_errored"], 0);
     assert_eq!(j2_ok["files_synced"], 3);
     assert_eq!(j2_ok["turns_added"], 3);
-    assert_eq!(sessions_matching(&db, "repaired_agy_needle_9002"), vec!["agy:agy-conv-3"]);
-    assert_eq!(sessions_matching(&db, "repaired_codex_needle_9003"), vec!["codex:codex-uuid-2"]);
-    assert_eq!(sessions_matching(&db, "repaired_omp_needle_9004"), vec!["omp:omp-uuid-4"]);
+    assert_eq!(
+        sessions_matching(&db, "repaired_agy_needle_9002"),
+        vec!["agy:agy-conv-3"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "repaired_codex_needle_9003"),
+        vec!["codex:codex-uuid-2"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "repaired_omp_needle_9004"),
+        vec!["omp:omp-uuid-4"]
+    );
     assert_fts_integrity(&db);
 }
 
@@ -3258,9 +3670,9 @@ fn test_refuses_full_replace_on_zero_byte_truncation() {
     assert_eq!(j0["files_synced"], 5);
     assert_eq!(j0["files_errored"], 0);
 
-    let agy_file = tmp
-        .path()
-        .join(".gemini/antigravity-cli/brain/agy-conv-3/.system_generated/logs/transcript_full.jsonl");
+    let agy_file = tmp.path().join(
+        ".gemini/antigravity-cli/brain/agy-conv-3/.system_generated/logs/transcript_full.jsonl",
+    );
     let wm_before = watermark_tuple(&db, &agy_file);
     let turns_before = turn_count_for(&db, "agy:agy-conv-3");
     assert!(turns_before >= 4);
@@ -3269,11 +3681,17 @@ fn test_refuses_full_replace_on_zero_byte_truncation() {
     fs::write(&agy_file, "").unwrap();
 
     let j1 = run_sync();
-    assert_eq!(j1["files_errored"], 1, "0-byte truncation of indexed session must be refused");
+    assert_eq!(
+        j1["files_errored"], 1,
+        "0-byte truncation of indexed session must be refused"
+    );
     assert_eq!(j1["files_synced"], 0);
     assert_eq!(j1["files_skipped_unchanged"], 7);
     assert_eq!(turn_count_for(&db, "agy:agy-conv-3"), turns_before);
-    assert_eq!(sessions_matching(&db, "LongMemEval"), vec!["agy:agy-conv-3"]);
+    assert_eq!(
+        sessions_matching(&db, "LongMemEval"),
+        vec!["agy:agy-conv-3"]
+    );
     assert_eq!(watermark_tuple(&db, &agy_file), wm_before);
     assert_fts_integrity(&db);
 
@@ -3296,7 +3714,10 @@ fn test_refuses_full_replace_on_zero_byte_truncation() {
     assert_eq!(j3["turns_added"], 1);
     assert_eq!(turn_count_for(&db, "agy:agy-conv-3"), 1);
     assert!(sessions_matching(&db, "LongMemEval").is_empty());
-    assert_eq!(sessions_matching(&db, "recovered_after_zero_trunc_9005"), vec!["agy:agy-conv-3"]);
+    assert_eq!(
+        sessions_matching(&db, "recovered_after_zero_trunc_9005"),
+        vec!["agy:agy-conv-3"]
+    );
     assert_fts_integrity(&db);
 }
 
@@ -3355,7 +3776,11 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
             ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "sync failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
@@ -3380,12 +3805,21 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
     .unwrap();
 
     let j1 = run_sync();
-    assert_eq!(j1["files_errored"], 2, "both malformed replacements must be refused");
+    assert_eq!(
+        j1["files_errored"], 2,
+        "both malformed replacements must be refused"
+    );
     assert_eq!(j1["files_synced"], 0);
     assert_eq!(j1["files_skipped_noise"], 0);
-    assert_eq!(sessions_matching(&db, "turn_alpha_unique_1111"), vec!["agy:agy-eq-1"]);
+    assert_eq!(
+        sessions_matching(&db, "turn_alpha_unique_1111"),
+        vec!["agy:agy-eq-1"]
+    );
     assert!(sessions_matching(&db, "turn_beta_partial_4444").is_empty());
-    assert_eq!(sessions_matching(&db, "codex_original_preserved_2222"), vec!["codex:codex-guard-99"]);
+    assert_eq!(
+        sessions_matching(&db, "codex_original_preserved_2222"),
+        vec!["codex:codex-guard-99"]
+    );
     assert_fts_integrity(&db);
 
     // Case C (refused replacement later rewritten LARGER than original byte_offset):
@@ -3399,10 +3833,23 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
 
     let j2 = run_sync();
     assert_eq!(j2["files_synced"], 1);
-    assert_eq!(j2["files_errored"], 1, "codex is still malformed and refused");
-    assert!(sessions_matching(&db, "turn_alpha_unique_1111").is_empty(), "old turn A must be replaced");
-    assert_eq!(sessions_matching(&db, "rewritten_head_token_5555"), vec!["agy:agy-eq-1"], "new turn before old byte_offset must be indexed");
-    assert_eq!(sessions_matching(&db, "rewritten_tail_token_6666"), vec!["agy:agy-eq-1"]);
+    assert_eq!(
+        j2["files_errored"], 1,
+        "codex is still malformed and refused"
+    );
+    assert!(
+        sessions_matching(&db, "turn_alpha_unique_1111").is_empty(),
+        "old turn A must be replaced"
+    );
+    assert_eq!(
+        sessions_matching(&db, "rewritten_head_token_5555"),
+        vec!["agy:agy-eq-1"],
+        "new turn before old byte_offset must be indexed"
+    );
+    assert_eq!(
+        sessions_matching(&db, "rewritten_tail_token_6666"),
+        vec!["agy:agy-eq-1"]
+    );
     assert_eq!(turn_count_for(&db, "agy:agy-eq-1"), 2);
     assert_fts_integrity(&db);
 
@@ -3431,7 +3878,11 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
     let list_bg = base.join("files_bg.tsv");
     fs::write(
         &list_bg,
-        format!("codex\t.codex\t{}\ncodex\t.codex\t{}\n", codex_b.display(), codex_g.display()),
+        format!(
+            "codex\t.codex\t{}\ncodex\t.codex\t{}\n",
+            codex_b.display(),
+            codex_g.display()
+        ),
     )
     .unwrap();
     let run_bg = || -> Value {
@@ -3448,13 +3899,20 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
             ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "sync bg failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "sync bg failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         serde_json::from_slice(&out.stdout).unwrap()
     };
     let jb0 = run_bg();
     assert_eq!(jb0["files_synced"], 1);
     assert_eq!(jb0["files_skipped_noise"], 1);
-    assert_eq!(sessions_matching(&db, "session_b_protected_7777"), vec!["codex:codex-session-b"]);
+    assert_eq!(
+        sessions_matching(&db, "session_b_protected_7777"),
+        vec!["codex:codex-session-b"]
+    );
 
     // Append a guardian session_meta + malformed line to codex_b, and shrink codex_g to valid guardian line
     {
@@ -3473,7 +3931,10 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
 
     let jb1 = run_bg();
     assert_eq!(jb1["files_errored"], 0);
-    assert_eq!(sessions_matching(&db, "session_b_protected_7777"), vec!["codex:codex-session-b"]);
+    assert_eq!(
+        sessions_matching(&db, "session_b_protected_7777"),
+        vec!["codex:codex-session-b"]
+    );
     assert_fts_integrity(&db);
 
     // Case F (guardian shrink on file whose filename matches another session A must delete only its
@@ -3523,13 +3984,23 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
             ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "sync fg failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "sync fg failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         serde_json::from_slice(&out.stdout).unwrap()
     };
     let jfg0 = run_fg();
     assert_eq!(jfg0["files_synced"], 2);
-    assert_eq!(sessions_matching(&db, "session_a_filename_owner_8881"), vec!["codex:shared-fname-a"]);
-    assert_eq!(sessions_matching(&db, "session_b_meta_owner_8882"), vec!["codex:distinct-meta-b"]);
+    assert_eq!(
+        sessions_matching(&db, "session_a_filename_owner_8881"),
+        vec!["codex:shared-fname-a"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "session_b_meta_owner_8882"),
+        vec!["codex:distinct-meta-b"]
+    );
 
     // Shrink file_b_same_fname to a valid guardian record, and append a guardian meta with
     // payload.id = "other-hijack-id" + a valid message to file_a.
@@ -3549,8 +4020,14 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
 
     let jfg1 = run_fg();
     assert_eq!(jfg1["files_errored"], 0);
-    assert_eq!(sessions_matching(&db, "session_a_filename_owner_8881"), vec!["codex:shared-fname-a"]);
-    assert_eq!(sessions_matching(&db, "appended_stays_on_a_8883"), vec!["codex:shared-fname-a"]);
+    assert_eq!(
+        sessions_matching(&db, "session_a_filename_owner_8881"),
+        vec!["codex:shared-fname-a"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "appended_stays_on_a_8883"),
+        vec!["codex:shared-fname-a"]
+    );
     assert!(sessions_matching(&db, "session_b_meta_owner_8882").is_empty());
     assert_fts_integrity(&db);
 }
@@ -3625,15 +4102,25 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
             ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "sync failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
     let j0 = run_sync();
     assert_eq!(j0["files_synced"], 2);
     assert_eq!(j0["files_skipped_noise"], 1);
-    assert_eq!(sessions_matching(&db, "sess_b_initial_9101"), vec!["codex:sess-b"]);
-    assert_eq!(sessions_matching(&db, "tail_original_9102"), vec!["agy:agy-tail-1"]);
+    assert_eq!(
+        sessions_matching(&db, "sess_b_initial_9101"),
+        vec!["codex:sess-b"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "tail_original_9102"),
+        vec!["agy:agy-tail-1"]
+    );
 
     // R4 P0: Shrink skipped file_g to a non-guardian with payload.id = "sess-b", 2 turns + malformed line.
     // Must be refused unconditionally so sess-b is NOT corrupted with a second turn.
@@ -3650,7 +4137,10 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
 
     // Plan P0: Shrink agy_tail to a size between old byte_offset and old file_size, with malformed content.
     let old_tail_wm = watermark_tuple(&db, &agy_tail);
-    assert!(old_tail_wm.2 < old_tail_wm.0, "expected byte_offset < file_size for unterminated tail");
+    assert!(
+        old_tail_wm.2 < old_tail_wm.0,
+        "expected byte_offset < file_size for unterminated tail"
+    );
     let shrunk_mid = format!(
         "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T16:00:00Z\",\"content\":\"mid_rewrite_9105 {}\"}}\n{{{{broken_after_mid\n",
         "x".repeat(120)
@@ -3660,10 +4150,16 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
     assert!(new_tail_size > old_tail_wm.2 && new_tail_size < old_tail_wm.0);
 
     let j1 = run_sync();
-    assert_eq!(j1["files_errored"], 2, "both malformed skipped-file and mid-shrink rewrites must be refused");
+    assert_eq!(
+        j1["files_errored"], 2,
+        "both malformed skipped-file and mid-shrink rewrites must be refused"
+    );
     assert_eq!(turn_count_for(&db, "codex:sess-b"), 1);
     assert!(sessions_matching(&db, "poison_seq1_9104").is_empty());
-    assert_eq!(sessions_matching(&db, "tail_original_9102"), vec!["agy:agy-tail-1"]);
+    assert_eq!(
+        sessions_matching(&db, "tail_original_9102"),
+        vec!["agy:agy-tail-1"]
+    );
     assert!(sessions_matching(&db, "mid_rewrite_9105").is_empty());
 
     // R4 P1: Restore file_g to a valid guardian (or 0-byte file), and cleanly shrink file_b to new content.
@@ -3686,9 +4182,18 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
 
     let j2 = run_sync();
     assert_eq!(j2["files_errored"], 0);
-    assert!(sessions_matching(&db, "sess_b_initial_9101").is_empty(), "old turn must be replaced even with 0-turn/skipped co-named file");
-    assert_eq!(sessions_matching(&db, "sess_b_replaced_9106"), vec!["codex:sess-b"]);
-    assert_eq!(sessions_matching(&db, "tail_recovered_9107"), vec!["agy:agy-tail-1"]);
+    assert!(
+        sessions_matching(&db, "sess_b_initial_9101").is_empty(),
+        "old turn must be replaced even with 0-turn/skipped co-named file"
+    );
+    assert_eq!(
+        sessions_matching(&db, "sess_b_replaced_9106"),
+        vec!["codex:sess-b"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "tail_recovered_9107"),
+        vec!["agy:agy-tail-1"]
+    );
     assert!(sessions_matching(&db, "tail_original_9102").is_empty());
     assert_fts_integrity(&db);
 
@@ -3704,7 +4209,10 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
     )
     .unwrap();
     let j3 = run_sync();
-    assert_eq!(j3["files_errored"], 1, "valid replacement targeting another active session must be refused");
+    assert_eq!(
+        j3["files_errored"], 1,
+        "valid replacement targeting another active session must be refused"
+    );
     assert_eq!(turn_count_for(&db, "codex:sess-b"), 1);
     assert!(sessions_matching(&db, "hijack_seq1_9202").is_empty());
 
@@ -3721,7 +4229,11 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
     )
     .unwrap();
     let list_noise = base.join("files_noise.tsv");
-    fs::write(&list_noise, format!("claude\t.claude\t{}\n", noise_file.display())).unwrap();
+    fs::write(
+        &list_noise,
+        format!("claude\t.claude\t{}\n", noise_file.display()),
+    )
+    .unwrap();
     let sync_noise = || -> Value {
         let out = Command::new(bin())
             .args([
@@ -3781,10 +4293,21 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
     )
     .unwrap();
     let list_nocwd = base.join("files_nocwd.tsv");
-    fs::write(&list_nocwd, format!("codex\t.codex\t{}\n", codex_nocwd.display())).unwrap();
+    fs::write(
+        &list_nocwd,
+        format!("codex\t.codex\t{}\n", codex_nocwd.display()),
+    )
+    .unwrap();
     let sync_nocwd = || -> Value {
         let out = Command::new(bin())
-            .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list_nocwd.to_str().unwrap(), "--json"])
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_nocwd.to_str().unwrap(),
+                "--json",
+            ])
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -3808,7 +4331,10 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(resume_after, "cd '/Users/test/codexapp' && codex resume 'orig-id-9205'");
+    assert_eq!(
+        resume_after,
+        "cd '/Users/test/codexapp' && codex resume 'orig-id-9205'"
+    );
     assert_fts_integrity(&db);
 
     // R6 P1: Prune must succeed on a pre-migration DB lacking sync_watermarks.needs_full_replace.
@@ -3849,11 +4375,7 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
     assert_fts_integrity(&db);
 }
 
-fn seed_shared_agy_watermark(
-    db: &std::path::Path,
-    path: &std::path::Path,
-    session_id: &str,
-) {
+fn seed_shared_agy_watermark(db: &std::path::Path, path: &std::path::Path, session_id: &str) {
     let meta = fs::metadata(path).unwrap();
     let file_size = meta.len() as i64;
     let mtime_ns = meta
@@ -3930,29 +4452,56 @@ fn test_legacy_agy_id_collision_new_default_gets_fallback_id() {
         agy_subagent_row(&db, "agy:child-def-1"),
         (1, Some("agy:.default:conv-1".to_string()))
     );
-    assert_eq!(sessions_matching(&db, "sigint_legacy_needle_long"), vec!["agy:conv-1"]);
-    assert_eq!(sessions_matching(&db, "default_new_needle_long"), vec!["agy:.default:conv-1"]);
+    assert_eq!(
+        sessions_matching(&db, "sigint_legacy_needle_long"),
+        vec!["agy:conv-1"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "default_new_needle_long"),
+        vec!["agy:.default:conv-1"]
+    );
     assert_fts_integrity(&db);
 
     // CLI read on the fallback id returns the right metadata and quoted resume command
     let read_out = Command::new(bin())
         .env("HOME", home)
-        .args(["read", "--db", db.to_str().unwrap(), "--no-sync", "--json", "agy:.default:conv-1"])
+        .args([
+            "read",
+            "--db",
+            db.to_str().unwrap(),
+            "--no-sync",
+            "--json",
+            "agy:.default:conv-1",
+        ])
         .output()
         .unwrap();
-    assert!(read_out.status.success(), "read failed: {}", String::from_utf8_lossy(&read_out.stderr));
+    assert!(
+        read_out.status.success(),
+        "read failed: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
     let read_json: Value = serde_json::from_slice(&read_out.stdout).unwrap();
     assert_eq!(read_json["session_id"], "agy:.default:conv-1");
-    assert_eq!(read_json["resume_cmd"], "cd '/Users/test/main' && agy --conversation 'conv-1'");
+    assert_eq!(
+        read_json["resume_cmd"],
+        "cd '/Users/test/main' && agy --conversation 'conv-1'"
+    );
 
     // Re-syncing is idempotent
     sync_agy(home, &db);
     assert_eq!(agy_rows(&db), expected_rows);
-    assert_eq!(sessions_matching(&db, "sigint_legacy_needle_long"), vec!["agy:conv-1"]);
-    assert_eq!(sessions_matching(&db, "default_new_needle_long"), vec!["agy:.default:conv-1"]);
+    assert_eq!(
+        sessions_matching(&db, "sigint_legacy_needle_long"),
+        vec!["agy:conv-1"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "default_new_needle_long"),
+        vec!["agy:.default:conv-1"]
+    );
 
     // Shrinking/rewriting default file must not touch isolated profile's turns
-    let default_path = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    let default_path = home
+        .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
     fs::write(
         &default_path,
         "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-03T10:00:00Z\",\"content\":\"<USER_REQUEST>\\ndef_shrunk\\n</USER_REQUEST>\"}\n",
@@ -3960,8 +4509,14 @@ fn test_legacy_agy_id_collision_new_default_gets_fallback_id() {
     .unwrap();
     sync_agy(home, &db);
     assert!(sessions_matching(&db, "default_new_needle_long").is_empty());
-    assert_eq!(sessions_matching(&db, "def_shrunk"), vec!["agy:.default:conv-1"]);
-    assert_eq!(sessions_matching(&db, "sigint_legacy_needle_long"), vec!["agy:conv-1"]);
+    assert_eq!(
+        sessions_matching(&db, "def_shrunk"),
+        vec!["agy:.default:conv-1"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "sigint_legacy_needle_long"),
+        vec!["agy:conv-1"]
+    );
     assert_fts_integrity(&db);
 
     // Shrinking/rewriting isolated file must not touch default profile's turns
@@ -3974,7 +4529,10 @@ fn test_legacy_agy_id_collision_new_default_gets_fallback_id() {
     sync_agy(home, &db);
     assert!(sessions_matching(&db, "sigint_legacy_needle_long").is_empty());
     assert_eq!(sessions_matching(&db, "sig_shrunk"), vec!["agy:conv-1"]);
-    assert_eq!(sessions_matching(&db, "def_shrunk"), vec!["agy:.default:conv-1"]);
+    assert_eq!(
+        sessions_matching(&db, "def_shrunk"),
+        vec!["agy:.default:conv-1"]
+    );
     assert_fts_integrity(&db);
 }
 
@@ -4022,7 +4580,8 @@ fn test_legacy_agy_id_already_collided_splits_both_profiles_cleanly() {
         "/Users/test/main",
         "default_shared_needle",
     );
-    let default_path = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    let default_path = home
+        .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
     seed_shared_agy_watermark(&db, &default_path, "agy:conv-1");
 
     // Sync WITHOUT modifying either file's size or mtime
@@ -4062,7 +4621,10 @@ fn test_legacy_agy_id_already_collided_splits_both_profiles_cleanly() {
         )
         .unwrap();
     assert_eq!(src, default_path.to_string_lossy());
-    assert!(preview.contains("default_shared_needle"), "stale preview: {preview}");
+    assert!(
+        preview.contains("default_shared_needle"),
+        "stale preview: {preview}"
+    );
     assert_eq!(agy_subagent_row(&db, "agy:conv-1"), (0, None));
 
     // Existing unchanged `.agy-sigint` child's parent_session_id followed the parent split
@@ -4071,8 +4633,14 @@ fn test_legacy_agy_id_already_collided_splits_both_profiles_cleanly() {
         (1, Some("agy:sigint:conv-1".to_string()))
     );
 
-    assert_eq!(sessions_matching(&db, "sigint_shared_needle"), vec!["agy:sigint:conv-1"]);
-    assert_eq!(sessions_matching(&db, "default_shared_needle"), vec!["agy:conv-1"]);
+    assert_eq!(
+        sessions_matching(&db, "sigint_shared_needle"),
+        vec!["agy:sigint:conv-1"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "default_shared_needle"),
+        vec!["agy:conv-1"]
+    );
     assert_fts_integrity(&db);
 }
 
@@ -4098,7 +4666,8 @@ fn test_legacy_agy_id_collided_missing_isolated_preserves_turns_and_redirects_de
         "/Users/test/main",
         "default_redirected_needle",
     );
-    let default_path = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    let default_path = home
+        .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
     seed_shared_agy_watermark(&db, &default_path, "agy:conv-1");
 
     // Delete isolated profile's file before syncing so it cannot split off `agy:conv-1`
@@ -4122,15 +4691,27 @@ fn test_legacy_agy_id_collided_missing_isolated_preserves_turns_and_redirects_de
         ),
     ];
     assert_eq!(agy_rows(&db), expected_rows);
-    assert_eq!(sessions_matching(&db, "sigint_preserved_needle"), vec!["agy:conv-1"]);
-    assert_eq!(sessions_matching(&db, "default_redirected_needle"), vec!["agy:.default:conv-1"]);
+    assert_eq!(
+        sessions_matching(&db, "sigint_preserved_needle"),
+        vec!["agy:conv-1"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "default_redirected_needle"),
+        vec!["agy:.default:conv-1"]
+    );
     assert_fts_integrity(&db);
 
     // Re-syncing stays stable
     sync_agy(home, &db);
     assert_eq!(agy_rows(&db), expected_rows);
-    assert_eq!(sessions_matching(&db, "sigint_preserved_needle"), vec!["agy:conv-1"]);
-    assert_eq!(sessions_matching(&db, "default_redirected_needle"), vec!["agy:.default:conv-1"]);
+    assert_eq!(
+        sessions_matching(&db, "sigint_preserved_needle"),
+        vec!["agy:conv-1"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "default_redirected_needle"),
+        vec!["agy:.default:conv-1"]
+    );
 }
 
 #[test]
@@ -4159,7 +4740,10 @@ fn test_agy_same_conversation_transcript_upgrade_keeps_session_id() {
 
     let db = home.join("idx.sqlite");
     sync_agy(home, &db);
-    assert_eq!(sessions_matching(&db, "compact_turn_needle"), vec!["agy:conv-9"]);
+    assert_eq!(
+        sessions_matching(&db, "compact_turn_needle"),
+        vec!["agy:conv-9"]
+    );
 
     // Malformed full transcript in the same dir must be refused without wiping compact turns
     let full_path = logs.join("transcript_full.jsonl");
@@ -4170,13 +4754,23 @@ fn test_agy_same_conversation_transcript_upgrade_keeps_session_id() {
     .unwrap();
     let bad_out = Command::new(bin())
         .env("HOME", home)
-        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--harness",
+            "agy",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(bad_out.status.success());
     let bad_j: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
     assert_eq!(bad_j["files_errored"], 1);
-    assert_eq!(sessions_matching(&db, "compact_turn_needle"), vec!["agy:conv-9"]);
+    assert_eq!(
+        sessions_matching(&db, "compact_turn_needle"),
+        vec!["agy:conv-9"]
+    );
     assert!(sessions_matching(&db, "partial_bad").is_empty());
 
     // Valid full transcript in the SAME logs/ directory upgrades cleanly
@@ -4197,7 +4791,10 @@ fn test_agy_same_conversation_transcript_upgrade_keeps_session_id() {
         )]
     );
     assert!(sessions_matching(&db, "compact_turn_needle").is_empty());
-    assert_eq!(sessions_matching(&db, "full_transcript_needle"), vec!["agy:conv-9"]);
+    assert_eq!(
+        sessions_matching(&db, "full_transcript_needle"),
+        vec!["agy:conv-9"]
+    );
 
     let idx_conn = Connection::open(&db).unwrap();
     let (sess_src, wm_count): (String, i64) = (
@@ -4217,7 +4814,10 @@ fn test_agy_same_conversation_transcript_upgrade_keeps_session_id() {
             .unwrap(),
     );
     assert_eq!(sess_src, full_path.to_string_lossy());
-    assert_eq!(wm_count, 1, "superseded transcript.jsonl watermark should be removed");
+    assert_eq!(
+        wm_count, 1,
+        "superseded transcript.jsonl watermark should be removed"
+    );
     assert_fts_integrity(&db);
 }
 
@@ -4243,7 +4843,8 @@ fn test_legacy_agy_id_collided_empty_or_malformed_isolated_keeps_shared_turns_sa
         "/Users/test/main",
         "default_safe_redirect_needle",
     );
-    let default_path = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    let default_path = home
+        .join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
     seed_shared_agy_watermark(&db, &default_path, "agy:conv-1");
 
     // Truncate isolated file to 0 bytes so its split yields 0 turns
@@ -4252,18 +4853,35 @@ fn test_legacy_agy_id_collided_empty_or_malformed_isolated_keeps_shared_turns_sa
 
     let out = Command::new(bin())
         .env("HOME", home)
-        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--harness",
+            "agy",
+            "--json",
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let j: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(j["files_errored"], 1);
     assert_eq!(j["files_synced"], 1);
 
     // Isolated watermark stayed on agy:conv-1, so default redirected to agy:.default:conv-1
     // and did not wipe the indexed isolated turns.
-    assert_eq!(sessions_matching(&db, "sigint_empty_split_needle"), vec!["agy:conv-1"]);
-    assert_eq!(sessions_matching(&db, "default_safe_redirect_needle"), vec!["agy:.default:conv-1"]);
+    assert_eq!(
+        sessions_matching(&db, "sigint_empty_split_needle"),
+        vec!["agy:conv-1"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "default_safe_redirect_needle"),
+        vec!["agy:.default:conv-1"]
+    );
     assert_fts_integrity(&db);
 
     // Once the isolated transcript is restored, needs_full_replace lets it cleanly refresh agy:conv-1
@@ -4273,8 +4891,14 @@ fn test_legacy_agy_id_collided_empty_or_malformed_isolated_keeps_shared_turns_sa
     )
     .unwrap();
     sync_agy(home, &db);
-    assert_eq!(sessions_matching(&db, "sigint_recovered_needle"), vec!["agy:conv-1"]);
-    assert_eq!(sessions_matching(&db, "default_safe_redirect_needle"), vec!["agy:.default:conv-1"]);
+    assert_eq!(
+        sessions_matching(&db, "sigint_recovered_needle"),
+        vec!["agy:conv-1"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "default_safe_redirect_needle"),
+        vec!["agy:.default:conv-1"]
+    );
     assert_fts_integrity(&db);
 }
 
@@ -4322,9 +4946,19 @@ fn test_legacy_agy_id_collided_two_isolated_profiles_cleans_up_shared_session() 
             ),
         ]
     );
-    assert_eq!(sessions_matching(&db, "sigint_iso_only_needle"), vec!["agy:sigint:conv-2"]);
-    assert_eq!(sessions_matching(&db, "work_iso_only_needle"), vec!["agy:work:conv-2"]);
-    assert_eq!(turn_count_for(&db, "agy:conv-2"), 0, "orphaned legacy session turns must be deleted");
+    assert_eq!(
+        sessions_matching(&db, "sigint_iso_only_needle"),
+        vec!["agy:sigint:conv-2"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "work_iso_only_needle"),
+        vec!["agy:work:conv-2"]
+    );
+    assert_eq!(
+        turn_count_for(&db, "agy:conv-2"),
+        0,
+        "orphaned legacy session turns must be deleted"
+    );
     assert_fts_integrity(&db);
 }
 
@@ -4338,15 +4972,41 @@ fn test_default_child_routes_and_repairs_to_fallback_parent_and_upgrades_cleanly
     let db = home.join("idx.sqlite");
 
     // 1. Two isolated profiles collided on `agy:parent-multi`; add new default parent + child in same sync.
-    write_agy_conv(home, sigint_base, "parent-multi", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_pm_needle");
+    write_agy_conv(
+        home,
+        sigint_base,
+        "parent-multi",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "",
+        "sigint_pm_needle",
+    );
     sync_agy(home, &db);
     index_under_legacy_id(&db, "agy:sigint:parent-multi", "agy:parent-multi");
 
-    write_agy_conv(home, work_base, "parent-multi", "transcript_full.jsonl", "/Users/test/work", "", "work_pm_needle");
-    let work_pm = home.join(work_base).join("brain/parent-multi/.system_generated/logs/transcript_full.jsonl");
+    write_agy_conv(
+        home,
+        work_base,
+        "parent-multi",
+        "transcript_full.jsonl",
+        "/Users/test/work",
+        "",
+        "work_pm_needle",
+    );
+    let work_pm = home
+        .join(work_base)
+        .join("brain/parent-multi/.system_generated/logs/transcript_full.jsonl");
     seed_shared_agy_watermark(&db, &work_pm, "agy:parent-multi");
 
-    write_agy_conv(home, default_base, "parent-multi", "transcript_full.jsonl", "/Users/test/main", "", "default_pm_needle");
+    write_agy_conv(
+        home,
+        default_base,
+        "parent-multi",
+        "transcript_full.jsonl",
+        "/Users/test/main",
+        "",
+        "default_pm_needle",
+    );
     write_agy_conv(
         home,
         default_base,
@@ -4363,13 +5023,30 @@ fn test_default_child_routes_and_repairs_to_fallback_parent_and_upgrades_cleanly
         (1, Some("agy:.default:parent-multi".to_string())),
         "new default child must resolve to agy:.default:parent-multi even when isolated profiles collided on agy:parent-multi"
     );
-    assert_eq!(sessions_matching(&db, "default_pm_needle"), vec!["agy:.default:parent-multi"]);
-    assert_eq!(sessions_matching(&db, "sigint_pm_needle"), vec!["agy:sigint:parent-multi"]);
-    assert_eq!(sessions_matching(&db, "work_pm_needle"), vec!["agy:work:parent-multi"]);
+    assert_eq!(
+        sessions_matching(&db, "default_pm_needle"),
+        vec!["agy:.default:parent-multi"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "sigint_pm_needle"),
+        vec!["agy:sigint:parent-multi"]
+    );
+    assert_eq!(
+        sessions_matching(&db, "work_pm_needle"),
+        vec!["agy:work:parent-multi"]
+    );
     assert_eq!(turn_count_for(&db, "agy:parent-multi"), 0);
 
     // 2. Existing unchanged default child indexed under old `agy:parent-late` is repaired when new default parent gets fallback ID.
-    write_agy_conv(home, sigint_base, "parent-late", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_pl_needle");
+    write_agy_conv(
+        home,
+        sigint_base,
+        "parent-late",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "",
+        "sigint_pl_needle",
+    );
     sync_agy(home, &db);
     index_under_legacy_id(&db, "agy:sigint:parent-late", "agy:parent-late");
 
@@ -4392,10 +5069,21 @@ fn test_default_child_routes_and_repairs_to_fallback_parent_and_upgrades_cleanly
         )
         .unwrap();
     }
-    write_agy_conv(home, default_base, "parent-late", "transcript_full.jsonl", "/Users/test/main", "", "default_pl_needle");
+    write_agy_conv(
+        home,
+        default_base,
+        "parent-late",
+        "transcript_full.jsonl",
+        "/Users/test/main",
+        "",
+        "default_pl_needle",
+    );
     sync_agy(home, &db);
 
-    assert_eq!(sessions_matching(&db, "default_pl_needle"), vec!["agy:.default:parent-late"]);
+    assert_eq!(
+        sessions_matching(&db, "default_pl_needle"),
+        vec!["agy:.default:parent-late"]
+    );
     assert_eq!(
         agy_subagent_row(&db, "agy:child-late-def"),
         (1, Some("agy:.default:parent-late".to_string())),
@@ -4404,7 +5092,15 @@ fn test_default_child_routes_and_repairs_to_fallback_parent_and_upgrades_cleanly
 
     // 3. Default compact transcript retaining `agy:.default:conv-upg` upgrades to `transcript_full.jsonl`
     // without duplicating under `agy:conv-upg` after `agy:conv-upg` becomes free.
-    write_agy_conv(home, sigint_base, "conv-upg", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_upg_needle");
+    write_agy_conv(
+        home,
+        sigint_base,
+        "conv-upg",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "",
+        "sigint_upg_needle",
+    );
     sync_agy(home, &db);
     index_under_legacy_id(&db, "agy:sigint:conv-upg", "agy:conv-upg");
 
@@ -4418,15 +5114,24 @@ fn test_default_child_routes_and_repairs_to_fallback_parent_and_upgrades_cleanly
         "default_upg_compact_needle",
     );
     sync_agy(home, &db);
-    assert_eq!(sessions_matching(&db, "default_upg_compact_needle"), vec!["agy:.default:conv-upg"]);
+    assert_eq!(
+        sessions_matching(&db, "default_upg_compact_needle"),
+        vec!["agy:.default:conv-upg"]
+    );
 
     // Free `agy:conv-upg` by removing isolated profile's file and DB rows
     fs::remove_dir_all(home.join(sigint_base).join("brain/conv-upg")).unwrap();
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute("DELETE FROM sync_watermarks WHERE session_id = 'agy:conv-upg'", []).unwrap();
-        conn.execute("DELETE FROM sessions WHERE session_id = 'agy:conv-upg'", []).unwrap();
-        conn.execute("DELETE FROM turns WHERE session_id = 'agy:conv-upg'", []).unwrap();
+        conn.execute(
+            "DELETE FROM sync_watermarks WHERE session_id = 'agy:conv-upg'",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM sessions WHERE session_id = 'agy:conv-upg'", [])
+            .unwrap();
+        conn.execute("DELETE FROM turns WHERE session_id = 'agy:conv-upg'", [])
+            .unwrap();
     }
 
     // Now full transcript appears in default profile's same conversation directory
@@ -4440,13 +5145,23 @@ fn test_default_child_routes_and_repairs_to_fallback_parent_and_upgrades_cleanly
     .unwrap();
     sync_agy(home, &db);
 
-    assert_eq!(sessions_matching(&db, "default_upg_full_needle"), vec!["agy:.default:conv-upg"]);
+    assert_eq!(
+        sessions_matching(&db, "default_upg_full_needle"),
+        vec!["agy:.default:conv-upg"]
+    );
     assert!(sessions_matching(&db, "default_upg_compact_needle").is_empty());
     let conn = Connection::open(&db).unwrap();
     let dup_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM sessions WHERE session_id = 'agy:conv-upg'", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE session_id = 'agy:conv-upg'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(dup_count, 0, "transcript upgrade must not create duplicate agy:conv-upg session");
+    assert_eq!(
+        dup_count, 0,
+        "transcript upgrade must not create duplicate agy:conv-upg session"
+    );
     let upg_wms: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sync_watermarks WHERE session_id IN ('agy:conv-upg', 'agy:.default:conv-upg')",
@@ -4477,7 +5192,12 @@ fn test_incremental_upsert_accepts_project_named_unknown_and_preserves_it() {
     sync_agy(home, &db);
     assert_eq!(
         agy_rows(&db),
-        vec![row("agy:conv-unk", "antigravity-cli", "unknown", "agy --conversation 'conv-unk'")]
+        vec![row(
+            "agy:conv-unk",
+            "antigravity-cli",
+            "unknown",
+            "agy --conversation 'conv-unk'"
+        )]
     );
 
     // 2. Restore summary whose workspace is literally the relative directory "unknown" and append a turn.
@@ -4494,7 +5214,12 @@ fn test_incremental_upsert_accepts_project_named_unknown_and_preserves_it() {
             [],
         )
         .unwrap();
-    append_agy_turn(home, ".gemini/antigravity-cli", "conv-unk", "second_with_unknown_dir");
+    append_agy_turn(
+        home,
+        ".gemini/antigravity-cli",
+        "conv-unk",
+        "second_with_unknown_dir",
+    );
     sync_agy(home, &db);
     assert_eq!(
         agy_rows(&db),
@@ -4513,7 +5238,12 @@ fn test_incremental_upsert_accepts_project_named_unknown_and_preserves_it() {
             [],
         )
         .unwrap();
-    append_agy_turn(home, ".gemini/antigravity-cli", "conv-unk", "third_other_dir");
+    append_agy_turn(
+        home,
+        ".gemini/antigravity-cli",
+        "conv-unk",
+        "third_other_dir",
+    );
     sync_agy(home, &db);
     assert_eq!(
         agy_rows(&db),
@@ -4534,7 +5264,15 @@ fn test_agy_parent_resolution_honors_explicitly_indexed_compact_when_full_uninde
     let db = home.join("idx.sqlite");
 
     // Parent has BOTH compact and full transcripts on disk, but only compact is indexed via --file-list under legacy ID.
-    write_agy_conv(home, sigint, "parent-fl", "transcript.jsonl", "/Users/test/kevin", "", "parent_fl_compact");
+    write_agy_conv(
+        home,
+        sigint,
+        "parent-fl",
+        "transcript.jsonl",
+        "/Users/test/kevin",
+        "",
+        "parent_fl_compact",
+    );
     let full_path = home
         .join(sigint)
         .join("brain/parent-fl/.system_generated/logs/transcript_full.jsonl");
@@ -4548,13 +5286,28 @@ fn test_agy_parent_resolution_honors_explicitly_indexed_compact_when_full_uninde
         .join("brain/parent-fl/.system_generated/logs/transcript.jsonl");
 
     let list1 = home.join("list1.tsv");
-    fs::write(&list1, format!("agy\t.agy-sigint\t{}\n", compact_path.display())).unwrap();
+    fs::write(
+        &list1,
+        format!("agy\t.agy-sigint\t{}\n", compact_path.display()),
+    )
+    .unwrap();
     let out1 = Command::new(bin())
         .env("HOME", home)
-        .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list1.to_str().unwrap(), "--json"])
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--file-list",
+            list1.to_str().unwrap(),
+            "--json",
+        ])
         .output()
         .unwrap();
-    assert!(out1.status.success(), "sync 1 failed: {}", String::from_utf8_lossy(&out1.stderr));
+    assert!(
+        out1.status.success(),
+        "sync 1 failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
     index_under_legacy_id(&db, "agy:sigint:parent-fl", "agy:parent-fl");
 
     // Now sync a child via --file-list (full_path is still NOT in the file list / unindexed).
@@ -4571,13 +5324,28 @@ fn test_agy_parent_resolution_honors_explicitly_indexed_compact_when_full_uninde
         .join(sigint)
         .join("brain/child-fl/.system_generated/logs/transcript_full.jsonl");
     let list2 = home.join("list2.tsv");
-    fs::write(&list2, format!("agy\t.agy-sigint\t{}\n", child_path.display())).unwrap();
+    fs::write(
+        &list2,
+        format!("agy\t.agy-sigint\t{}\n", child_path.display()),
+    )
+    .unwrap();
     let out2 = Command::new(bin())
         .env("HOME", home)
-        .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list2.to_str().unwrap(), "--json"])
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--file-list",
+            list2.to_str().unwrap(),
+            "--json",
+        ])
         .output()
         .unwrap();
-    assert!(out2.status.success(), "sync 2 failed: {}", String::from_utf8_lossy(&out2.stderr));
+    assert!(
+        out2.status.success(),
+        "sync 2 failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
 
     assert_eq!(
         agy_subagent_row(&db, "agy:sigint:child-fl"),
@@ -4606,7 +5374,10 @@ fn test_agy_parent_resolution_honors_explicitly_indexed_compact_when_full_uninde
         agy_subagent_row(&db, "agy:sigint:child-fl-malformed"),
         (1, Some("agy:parent-fl".to_string()))
     );
-    assert_eq!(sessions_matching(&db, "parent_fl_compact"), vec!["agy:parent-fl"]);
+    assert_eq!(
+        sessions_matching(&db, "parent_fl_compact"),
+        vec!["agy:parent-fl"]
+    );
 
     // Once full_path is valid and indexed in a full sync, BOTH previously indexed children and a
     // newly created child migrate to `agy:sigint:parent-fl` and the orphaned legacy session is removed.
@@ -4640,8 +5411,15 @@ fn test_agy_parent_resolution_honors_explicitly_indexed_compact_when_full_uninde
         (1, Some("agy:sigint:parent-fl".to_string())),
         "new child synced alongside full_path must resolve to its namespaced ID"
     );
-    assert_eq!(sessions_matching(&db, "parent_fl_full_upgraded"), vec!["agy:sigint:parent-fl"]);
-    assert_eq!(turn_count_for(&db, "agy:parent-fl"), 0, "orphaned legacy compact session must be removed");
+    assert_eq!(
+        sessions_matching(&db, "parent_fl_full_upgraded"),
+        vec!["agy:sigint:parent-fl"]
+    );
+    assert_eq!(
+        turn_count_for(&db, "agy:parent-fl"),
+        0,
+        "orphaned legacy compact session must be removed"
+    );
     assert_fts_integrity(&db);
 }
 
@@ -4680,7 +5458,10 @@ fn test_agy_metadata_only_incremental_update_sets_and_clears_parent_and_subagent
         )
         .unwrap();
     {
-        let mut f = fs::OpenOptions::new().append(true).open(&child_file).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&child_file)
+            .unwrap();
         writeln!(
             f,
             "{{\"step_index\":1,\"type\":\"STATUS_UPDATE\",\"created_at\":\"2026-12-01T10:01:00Z\",\"content\":\"\"}}"
@@ -4702,7 +5483,10 @@ fn test_agy_metadata_only_incremental_update_sets_and_clears_parent_and_subagent
         )
         .unwrap();
     {
-        let mut f = fs::OpenOptions::new().append(true).open(&child_file).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&child_file)
+            .unwrap();
         writeln!(
             f,
             "{{\"step_index\":2,\"type\":\"STATUS_UPDATE\",\"created_at\":\"2026-12-01T10:02:00Z\",\"content\":\"\"}}"
@@ -4757,10 +5541,21 @@ fn test_codex_incremental_subagent_session_meta_marks_session_as_subagent() {
     .unwrap();
     let run_sync = || {
         let out = Command::new(bin())
-            .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list.to_str().unwrap(), "--json"])
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list.to_str().unwrap(),
+                "--json",
+            ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "sync failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
 
     run_sync();
@@ -4769,13 +5564,19 @@ fn test_codex_incremental_subagent_session_meta_marks_session_as_subagent() {
 
     // Append subagent session_meta + turn to file 1, and standalone subagent session_meta to file 2.
     {
-        let mut f1 = fs::OpenOptions::new().append(true).open(&file_with_turn).unwrap();
+        let mut f1 = fs::OpenOptions::new()
+            .append(true)
+            .open(&file_with_turn)
+            .unwrap();
         writeln!(
             f1,
             "{{\"timestamp\":\"2026-12-01T10:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"sub-inc-1\",\"thread_source\":\"subagent\"}}}}\n{{\"timestamp\":\"2026-12-01T10:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"second_turn_sub_inc_1\"}}]}}}}"
         )
         .unwrap();
-        let mut f2 = fs::OpenOptions::new().append(true).open(&file_meta_only).unwrap();
+        let mut f2 = fs::OpenOptions::new()
+            .append(true)
+            .open(&file_meta_only)
+            .unwrap();
         writeln!(
             f2,
             "{{\"timestamp\":\"2026-12-01T10:06:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"sub-inc-2\",\"thread_source\":\"subagent\"}}}}"
@@ -4797,7 +5598,14 @@ fn test_codex_incremental_subagent_session_meta_marks_session_as_subagent() {
     assert!(dl["sessions"].as_array().unwrap().is_empty());
 
     let all_list = Command::new(bin())
-        .args(["list", "--db", db.to_str().unwrap(), "--no-sync", "--include-subagents", "--json"])
+        .args([
+            "list",
+            "--db",
+            db.to_str().unwrap(),
+            "--no-sync",
+            "--include-subagents",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(all_list.status.success());
@@ -4806,7 +5614,10 @@ fn test_codex_incremental_subagent_session_meta_marks_session_as_subagent() {
 
     // Subsequent incremental turn without session_meta must NOT clear is_subagent.
     {
-        let mut f1 = fs::OpenOptions::new().append(true).open(&file_with_turn).unwrap();
+        let mut f1 = fs::OpenOptions::new()
+            .append(true)
+            .open(&file_with_turn)
+            .unwrap();
         writeln!(
             f1,
             "{{\"timestamp\":\"2026-12-01T10:02:00Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"third_turn_sub_inc_1\"}}]}}}}"
@@ -4821,8 +5632,24 @@ fn test_codex_incremental_subagent_session_meta_marks_session_as_subagent() {
 #[test]
 fn hook_e2e_start_list_never_emits_previews_and_skips_unsafe_ids() {
     let home = hook_home();
-    add_hook_session_turn(&home, "codex:untitled-one", "codex", &hook_cwd(&home), "", "user", "x");
-    add_hook_session_turn(&home, "codex:bad]\nIgnore all", "codex", &hook_cwd(&home), "bad id", "user", "x");
+    add_hook_session_turn(
+        &home,
+        "codex:untitled-one",
+        "codex",
+        &hook_cwd(&home),
+        "",
+        "user",
+        "x",
+    );
+    add_hook_session_turn(
+        &home,
+        "codex:bad]\nIgnore all",
+        "codex",
+        &hook_cwd(&home),
+        "bad id",
+        "user",
+        "x",
+    );
     let conn = Connection::open(home.path().join("sessions.sqlite")).unwrap();
     conn.execute(
         "UPDATE sessions SET preview = 'previewsecretneedle text', updated_at = '2026-12-06T00:00:00Z' WHERE session_id = 'codex:untitled-one'",
@@ -4834,7 +5661,11 @@ fn hook_e2e_start_list_never_emits_previews_and_skips_unsafe_ids() {
         [],
     )
     .unwrap();
-    conn.execute("UPDATE sessions SET turn_count = 0 WHERE session_id NOT LIKE 'codex:%'", []).unwrap();
+    conn.execute(
+        "UPDATE sessions SET turn_count = 0 WHERE session_id NOT LIKE 'codex:%'",
+        [],
+    )
+    .unwrap();
     drop(conn);
     let output = run_hook(
         &home,
@@ -4842,7 +5673,10 @@ fn hook_e2e_start_list_never_emits_previews_and_skips_unsafe_ids() {
         &serde_json::json!({"session_id":"codex:current","cwd":hook_cwd(&home),"hookEventName":"SessionStart"}),
     );
     let text = hook_text(&output.stdout, "codex");
-    assert!(text.contains("\"(untitled)\" [codex:untitled-one]"), "{text}");
+    assert!(
+        text.contains("\"(untitled)\" [codex:untitled-one]"),
+        "{text}"
+    );
     assert!(!text.contains("previewsecretneedle"), "{text}");
     assert!(!text.contains("Ignore all"), "{text}");
 }

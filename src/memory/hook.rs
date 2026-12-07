@@ -458,7 +458,7 @@ fn recent_sessions(
          FROM sessions
          WHERE turn_count >= 10 AND is_subagent = 0
          ORDER BY updated_at DESC";
-    let mut stmt = conn.prepare(&sql).map_err(|error| error.to_string())?;
+    let mut stmt = conn.prepare(sql).map_err(|error| error.to_string())?;
     let mut rows = stmt.query([]).map_err(|error| error.to_string())?;
     let mut pointers = Vec::new();
     while let Some(row) = rows.next().map_err(|error| error.to_string())? {
@@ -721,7 +721,7 @@ fn redact(input: &str, long_runs: bool) -> String {
             }
         }
     }
-    for (key, _) in output.match_indices(|ch: char| ch == '=' || ch == ':') {
+    for (key, _) in output.match_indices(['=', ':']) {
         let field = output[..key]
             .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
             .rev()
