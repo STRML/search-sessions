@@ -1620,6 +1620,34 @@ fn test_agy_child_resolves_legacy_watermarked_parent() {
     let read_json: Value = serde_json::from_slice(&read_out.stdout).unwrap();
     assert_eq!(read_json["is_subagent"], true);
     assert_eq!(read_json["parent_session_id"], "agy:parent-1");
+
+    // Clearing parent_conversation_id in the summary clears is_subagent & parent_session_id on re-sync
+    {
+        let conn = Connection::open(home.join(sigint).join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "UPDATE conversation_summaries SET parent_conversation_id = '' WHERE conversation_id = 'child-late'",
+            [],
+        )
+        .unwrap();
+    }
+    append_agy_turn(home, sigint, "child-late", "child_late_third");
+    sync_agy(home, &db);
+    assert_eq!(agy_subagent_row(&db, "agy:sigint:child-late"), (0, None));
+
+    // When transcript_full.jsonl is deleted leaving transcript.jsonl (indexed under the namespaced id),
+    // a new child must resolve to the active compact transcript's id instead of the stale full watermark.
+    write_agy_conv(home, sigint, "parent-swap", "transcript_full.jsonl", "/Users/test/kevin", "", "swap_full");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:parent-swap", "agy:parent-swap");
+    fs::remove_file(home.join(sigint).join("brain/parent-swap/.system_generated/logs/transcript_full.jsonl")).unwrap();
+    write_agy_conv(home, sigint, "parent-swap", "transcript.jsonl", "/Users/test/kevin", "", "swap_compact");
+    sync_agy(home, &db);
+    write_agy_conv(home, sigint, "child-swap", "transcript_full.jsonl", "/Users/test/kevin", "parent-swap", "swap_child");
+    sync_agy(home, &db);
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-swap"),
+        (1, Some("agy:sigint:parent-swap".to_string()))
+    );
 }
 
 #[test]

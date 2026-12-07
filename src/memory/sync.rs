@@ -283,10 +283,31 @@ fn agy_profile_for_base(base: &Path) -> String {
     "antigravity-cli".to_string()
 }
 
+fn lookup_watermark_session_id(
+    candidate: &Path,
+    watermarks: &HashMap<String, Watermark>,
+) -> Option<String> {
+    if let Some(key) = candidate.to_str()
+        && let Some(wm) = watermarks.get(key).filter(|w| !w.session_id.is_empty())
+    {
+        return Some(wm.session_id.clone());
+    }
+    let canon = fs::canonicalize(candidate).ok()?;
+    for (path, wm) in watermarks {
+        if wm.session_id.is_empty() {
+            continue;
+        }
+        if fs::canonicalize(path).ok().as_ref() == Some(&canon) {
+            return Some(wm.session_id.clone());
+        }
+    }
+    None
+}
+
 /// Resolve an agy child's `parent_session_id` through the parent's watermark in the same profile
 /// (`config_dir`), preserving legacy `agy:<parent>` IDs when the parent was indexed before
-/// isolated-profile namespacing. Falls back to `agy_session_id(profile, parent_conv_id)` when no
-/// watermark exists in this profile or when `parent_conv_id` is not a valid conversation folder id.
+/// isolated-profile namespacing. Mirrors `discover_files` transcript selection so a stale
+/// watermark for a deleted `transcript_full.jsonl` cannot override an active `transcript.jsonl`.
 fn resolve_agy_parent_session_id(
     config_dir: &Path,
     profile: &str,
@@ -301,17 +322,21 @@ fn resolve_agy_parent_session_id(
         .join(parent_conv_id)
         .join(".system_generated")
         .join("logs");
-    for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
-        let candidate = logs.join(filename);
-        let key = candidate.to_string_lossy();
-        if let Some(wm) = watermarks
-            .get(key.as_ref())
-            .filter(|w| !w.session_id.is_empty())
-        {
-            return wm.session_id.clone();
-        }
+    let full = logs.join("transcript_full.jsonl");
+    let compact = logs.join("transcript.jsonl");
+
+    if full.is_file() {
+        return lookup_watermark_session_id(&full, watermarks)
+            .unwrap_or_else(|| agy_session_id(profile, parent_conv_id));
     }
-    agy_session_id(profile, parent_conv_id)
+    if compact.is_file() {
+        return lookup_watermark_session_id(&compact, watermarks)
+            .unwrap_or_else(|| agy_session_id(profile, parent_conv_id));
+    }
+
+    lookup_watermark_session_id(&full, watermarks)
+        .or_else(|| lookup_watermark_session_id(&compact, watermarks))
+        .unwrap_or_else(|| agy_session_id(profile, parent_conv_id))
 }
 
 fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>), String> {
@@ -423,6 +448,7 @@ fn commit_chunk(
     conn: &mut Connection,
     patches: &[SessionPatch],
     had_watermark: &HashSet<String>,
+    authoritative_parent: &HashSet<String>,
     fts_mode: FtsMode,
 ) -> Result<usize, String> {
     let tx = conn
@@ -457,8 +483,14 @@ fn commit_chunk(
                         WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at
                         ELSE sessions.updated_at
                     END,
-                    is_subagent = MAX(sessions.is_subagent, excluded.is_subagent),
-                    parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
+                    is_subagent = CASE
+                        WHEN ?15 = 1 THEN excluded.is_subagent
+                        ELSE sessions.is_subagent
+                    END,
+                    parent_session_id = CASE
+                        WHEN ?15 = 1 THEN excluded.parent_session_id
+                        ELSE sessions.parent_session_id
+                    END,
                     preview = CASE
                         WHEN sessions.preview = '' AND excluded.preview != '' THEN excluded.preview
                         ELSE sessions.preview
@@ -578,6 +610,11 @@ fn commit_chunk(
                     }
                 }
 
+                let update_parent: i64 = if authoritative_parent.contains(&p.source_path) {
+                    1
+                } else {
+                    0
+                };
                 upsert_session
                     .execute(params![
                         p.session_id,
@@ -594,6 +631,7 @@ fn commit_chunk(
                         p.preview.as_deref().unwrap_or(""),
                         p.source_path,
                         p.resume_cmd.as_deref().unwrap_or(""),
+                        update_parent,
                     ])
                     .map_err(|e| format!("upsert session {}: {e}", p.session_id))?;
             }
@@ -946,11 +984,23 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
 
         let mut ok_patches = Vec::with_capacity(parsed.len());
         let mut had_wm = HashSet::new();
+        let mut authoritative_parent = HashSet::new();
         for (idx, res) in parsed.into_iter().enumerate() {
             match res {
                 Ok(p) => {
-                    if chunk[idx].1.is_some() {
+                    let (item, prev_wm) = chunk[idx];
+                    if prev_wm.is_some() {
                         had_wm.insert(p.source_path.clone());
+                    }
+                    let has_parent_meta = match item.harness {
+                        Harness::Claude => true,
+                        Harness::Agy => agy_summaries
+                            .get(&item.config_dir)
+                            .is_some_and(|m| m.contains_key(&item.native_hint)),
+                        Harness::Codex | Harness::Omp => p.full_replace,
+                    };
+                    if has_parent_meta {
+                        authoritative_parent.insert(p.source_path.clone());
                     }
                     if p.skip_reason.is_some() {
                         files_skipped_noise += 1;
@@ -967,7 +1017,13 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         }
 
         if !ok_patches.is_empty() {
-            turns_added += commit_chunk(&mut conn, &ok_patches, &had_wm, args.fts_mode)?;
+            turns_added += commit_chunk(
+                &mut conn,
+                &ok_patches,
+                &had_wm,
+                &authoritative_parent,
+                args.fts_mode,
+            )?;
         }
     }
 
