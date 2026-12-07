@@ -5893,6 +5893,74 @@ fn hook_e2e_recall_keeps_rare_subject_before_trailing_generic_words() {
             "rarest subject must rank ahead of trailing generic hits: {stdout}"
         );
     }
+
+    // Multi-word co-occurrence must still outrank 1-term hits when terms[0].doc < terms[1].doc.
+    let multi_home = hook_home();
+    let multi_cwd = hook_cwd(&multi_home);
+    add_hook_session_turn(
+        &multi_home,
+        "claude:target-starvation",
+        "claude",
+        &multi_cwd,
+        "SQLite WAL checkpoint starvation",
+        "assistant",
+        "In our storage engine we resolved the sqlite wal checkpoint starvation issue during heavy concurrent writes",
+    );
+    for (idx, body) in [
+        "Fixed mutex starvation.",
+        "Fixed rayon queue starvation.",
+        "Fixed tokio worker starvation.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        add_hook_session_turn(
+            &multi_home,
+            &format!("claude:short-starve-{idx}"),
+            "claude",
+            &multi_cwd,
+            "Starvation",
+            "assistant",
+            body,
+        );
+    }
+    for idx in 0..4 {
+        add_hook_session_turn(
+            &multi_home,
+            &format!("claude:ckpt-{idx}"),
+            "claude",
+            &multi_cwd,
+            "Checkpoint",
+            "assistant",
+            "Adjusted checkpoint interval",
+        );
+    }
+    for idx in 0..5 {
+        add_hook_session_turn(
+            &multi_home,
+            &format!("claude:wal-{idx}"),
+            "claude",
+            &multi_cwd,
+            "WAL",
+            "assistant",
+            "Configured sqlite wal mode",
+        );
+    }
+    let multi_out = run_hook(
+        &multi_home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": multi_cwd,
+            "hookEventName": "UserPromptSubmit",
+            "prompt": "how did we fix sqlite wal checkpoint starvation last time"
+        }),
+    );
+    let multi_stdout = String::from_utf8_lossy(&multi_out.stdout);
+    assert!(
+        multi_stdout.contains("claude:target-starvation"),
+        "multi-term subject match must not be dropped by solo rarest-term tier: {multi_stdout}"
+    );
 }
 
 #[test]
@@ -6207,6 +6275,70 @@ fn hook_e2e_pointer_titles_keep_ordinary_words_and_withhold_tokens() {
             "secret {leaked:?} leaked: {secret_text}"
         );
     }
+
+    let extra_secret_home = hook_home();
+    let extra_cwd = hook_cwd(&extra_secret_home);
+    let conn = Connection::open(extra_secret_home.path().join("sessions.sqlite")).unwrap();
+    conn.execute("UPDATE sessions SET turn_count = 0", [])
+        .unwrap();
+    drop(conn);
+    let hf = ["hf_", "abcdefghij1234567890"].concat();
+    let npm = ["npm_", "abcdefghijklmnop1234"].concat();
+    let extra_secrets = [
+        (format!("{{\"id\":\"{hf}\",\"env\":\"prod\"}}"), hf.clone()),
+        (format!("curl https://example.com/?key={hf}&mode=read"), hf),
+        (
+            format!("curl https://registry.npmjs.org/?u={npm}&x=1 and {npm}."),
+            npm,
+        ),
+        (
+            "Sign in with token 482613".to_string(),
+            "482613".to_string(),
+        ),
+        (
+            "Use token \"orchid\" and token `sapphire`".to_string(),
+            "orchid".to_string(),
+        ),
+    ];
+    for (idx, (title, _)) in extra_secrets.iter().enumerate() {
+        let id = format!("claude:xsec-{idx}");
+        add_hook_session_turn(
+            &extra_secret_home,
+            &id,
+            "claude",
+            &extra_cwd,
+            title,
+            "user",
+            "secret",
+        );
+        let conn = Connection::open(extra_secret_home.path().join("sessions.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE session_id = ?2",
+            rusqlite::params![format!("2026-12-07T0{idx}:00:00Z"), id],
+        )
+        .unwrap();
+    }
+    let extra_out = run_hook(
+        &extra_secret_home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": extra_cwd,
+            "hookEventName": "SessionStart"
+        }),
+    );
+    let extra_text = hook_text(&extra_out.stdout, "claude");
+    assert_eq!(
+        extra_text.matches("title withheld").count(),
+        extra_secrets.len(),
+        "every embedded/numeric/quoted secret must be withheld: {extra_text}"
+    );
+    for (_, leaked) in &extra_secrets {
+        assert!(
+            !extra_text.contains(leaked),
+            "secret {leaked:?} leaked: {extra_text}"
+        );
+    }
 }
 
 #[test]
@@ -6271,6 +6403,71 @@ fn hook_e2e_watchdog_exits_even_when_stdout_pipe_is_full() {
         elapsed < std::time::Duration::from_millis(900),
         "full-pipe hook should exit near budget+grace, took {elapsed:?}"
     );
+
+    // Partially filled pipe (only 600 bytes free for a >1,000-byte JSON response): must emit
+    // either complete JSON or zero bytes, never a truncated JSON prefix.
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Read;
+        let cwd = hook_cwd(&home);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("UPDATE sessions SET turn_count = 0", [])
+            .unwrap();
+        drop(conn);
+        for idx in 0..5 {
+            add_hook_session_turn(
+                &home,
+                &format!("claude:long-{idx}"),
+                "claude",
+                &cwd,
+                &format!("Long title {idx} {}", "x".repeat(65)),
+                "assistant",
+                "x",
+            );
+        }
+        let (mut p_reader, mut p_writer) = std::io::pipe().unwrap();
+        let prefill_len = 65_536 - 600;
+        p_writer.write_all(&vec![b'P'; prefill_len]).unwrap();
+        let child_out = p_writer.try_clone().unwrap();
+        drop(p_writer);
+        let mut child = Command::new(bin())
+            .args([
+                "hook",
+                "claude",
+                "--db",
+                db.to_str().unwrap(),
+                "--budget-ms",
+                "300",
+            ])
+            .env("HOME", home.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::from(child_out))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let p_started = std::time::Instant::now();
+        let p_status = child.wait().unwrap();
+        let p_elapsed = p_started.elapsed();
+        assert!(p_status.success());
+        assert!(
+            p_elapsed < std::time::Duration::from_millis(900),
+            "partial-pipe hook took {p_elapsed:?}"
+        );
+        let mut drained = Vec::new();
+        p_reader.read_to_end(&mut drained).unwrap();
+        let extra = &drained[prefill_len..];
+        assert!(
+            extra.is_empty() || serde_json::from_slice::<Value>(extra).is_ok(),
+            "hook must emit whole JSON or zero bytes on a partial pipe, got {} bytes",
+            extra.len()
+        );
+    }
 }
 
 #[test]

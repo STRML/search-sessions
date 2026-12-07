@@ -134,6 +134,33 @@ struct Pointer {
     repo_match: bool,
 }
 
+#[cfg(unix)]
+fn stdout_pipe_has_space(needed: usize) -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let Ok(dup) = io::stdout().as_fd().try_clone_to_owned() else {
+        return true;
+    };
+    let Ok(meta) = std::fs::File::from(dup).metadata() else {
+        return true;
+    };
+    if !meta.file_type().is_fifo() {
+        return true;
+    }
+    let used = meta.size();
+    let cap = meta.blksize();
+    if used == 0 || cap == 0 {
+        return true;
+    }
+    cap.saturating_sub(used) >= needed as u64
+}
+
+#[cfg(not(unix))]
+fn stdout_pipe_has_space(_needed: usize) -> bool {
+    true
+}
+
 fn write_within_budget(
     bytes: &[u8],
     started: Instant,
@@ -238,8 +265,13 @@ pub fn run(args: HookArgs) {
     let Ok(serialized) = serde_json::to_vec(&make_output(args.harness, &event, &text)) else {
         return;
     };
-    let mut stdout = io::stdout().lock();
-    let _ = write_within_budget(&serialized, started, budget, &write_state, &mut stdout);
+    while started.elapsed() < budget && !stdout_pipe_has_space(serialized.len()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if started.elapsed() < budget && stdout_pipe_has_space(serialized.len()) {
+        let mut stdout = io::stdout().lock();
+        let _ = write_within_budget(&serialized, started, budget, &write_state, &mut stdout);
+    }
 }
 
 enum HookAction {
@@ -412,16 +444,12 @@ fn recall_output(
             .join(" OR ")
     };
 
-    let anchor_end = terms.len().min(ANCHOR_TERMS);
-    let mut tiers: Vec<&[SelectedTerm]> = Vec::new();
-    if terms.len() >= 2 && terms[0].doc < terms[1].doc {
-        tiers.push(&terms[..1]);
-        if anchor_end > 1 {
-            tiers.push(&terms[1..anchor_end]);
-        }
+    let anchor_end = if terms.len() <= 5 {
+        terms.len()
     } else {
-        tiers.push(&terms[..anchor_end]);
-    }
+        ANCHOR_TERMS
+    };
+    let mut tiers: Vec<&[SelectedTerm]> = vec![&terms[..anchor_end]];
     if anchor_end < terms.len() {
         tiers.push(&terms[anchor_end..]);
     }
@@ -457,11 +485,32 @@ fn recall_output(
         }
     }
 
-    let pointers: Vec<_> = repo_hits
+    let mut pointers: Vec<_> = repo_hits
         .into_iter()
         .chain(other_hits)
         .take(RECALL_LIMIT)
         .collect();
+
+    if terms.len() >= 2 && terms[0].doc < terms[1].doc {
+        let rare_query = or_query(&terms[..1]);
+        let rare_hits = rows_to_pointers(
+            search_hook_rows(conn, &rare_query, current_id)?,
+            current_key,
+            &mut repo_cache,
+        );
+        let top_ids: HashSet<_> = pointers.iter().map(|p| p.session_id.as_str()).collect();
+        let has_rare = rare_hits
+            .iter()
+            .any(|hit| top_ids.contains(hit.session_id.as_str()));
+        if !has_rare
+            && let Some(best_rare) = rare_hits.into_iter().next()
+            && (best_rare.repo_match || pointers.iter().all(|p| !p.repo_match))
+        {
+            pointers.insert(0, best_rare);
+            pointers.truncate(RECALL_LIMIT);
+        }
+    }
+
     Ok(nonempty(format_pointers(&pointers)))
 }
 
@@ -941,21 +990,39 @@ fn redact(input: &str, long_runs: bool) -> String {
         while let Some(found) = lower[offset..].find(prefix) {
             let start = offset + found;
             let boundary = has_prefix_boundary(lower.as_bytes(), start);
-            let end = token_end(&output, start);
-            let trimmed = output[start..end].trim_end_matches(TRIM_PUNCT);
-            let suffix = trimmed.get(prefix.len()..).unwrap_or_default();
-            let prefix_matches = if !boundary || suffix.is_empty() {
+            let mut end = token_end(&output, start);
+            let prefix_matches = if !boundary {
                 false
-            } else if prefix == "eyj" {
-                trimmed.contains('.') || trimmed.len() >= 12
-            } else if matches!(prefix, "akia" | "aiza") {
-                trimmed.len() >= 12
             } else if matches!(prefix, "hf_" | "npm_") {
-                &output[start..start + prefix.len()] == prefix
-                    && suffix.len() >= 10
-                    && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                if &output[start..start + prefix.len()] == prefix {
+                    let suffix_start = start + prefix.len();
+                    let run_len = output.as_bytes()[suffix_start..]
+                        .iter()
+                        .take_while(|byte| byte.is_ascii_alphanumeric())
+                        .count();
+                    let run_end = suffix_start + run_len;
+                    let next_byte = output.as_bytes().get(run_end).copied();
+                    if run_len >= 10 && !matches!(next_byte, Some(b'_' | b'-')) {
+                        end = run_end;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             } else {
-                suffix.len() >= 8
+                let trimmed = output[start..end].trim_end_matches(TRIM_PUNCT);
+                let suffix = trimmed.get(prefix.len()..).unwrap_or_default();
+                if suffix.is_empty() {
+                    false
+                } else if prefix == "eyj" {
+                    trimmed.contains('.') || trimmed.len() >= 12
+                } else if matches!(prefix, "akia" | "aiza") {
+                    trimmed.len() >= 12
+                } else {
+                    suffix.len() >= 8
+                }
             };
             if prefix_matches {
                 ranges.push((start, end));
@@ -1010,24 +1077,20 @@ fn redact(input: &str, long_runs: bool) -> String {
                     .map(|(index, _)| after + index);
                 if let Some(raw_start) = raw_start {
                     let first = output[raw_start..].chars().next();
-                    let (quoted, inner_start, value_end) = if matches!(first, Some('\'' | '"')) {
-                        let quote = first.unwrap();
-                        let inner = raw_start + quote.len_utf8();
-                        let end = closing_quote(&output[inner..], quote)
-                            .map(|length| inner + length + quote.len_utf8())
-                            .unwrap_or(output.len());
-                        (true, inner, end)
-                    } else {
-                        (false, raw_start, token_end(&output, raw_start))
-                    };
-                    let inner = if quoted {
-                        let quote = first.unwrap();
-                        output[inner_start..value_end]
-                            .strip_suffix(quote)
-                            .unwrap_or(&output[inner_start..value_end])
-                    } else {
-                        &output[inner_start..value_end]
-                    };
+                    let (quoted, inner, value_end) =
+                        if let Some(quote) = first.filter(|ch| matches!(ch, '\'' | '"' | '`')) {
+                            let inner_start = raw_start + quote.len_utf8();
+                            let end = closing_quote(&output[inner_start..], quote)
+                                .map(|length| inner_start + length + quote.len_utf8())
+                                .unwrap_or(output.len());
+                            let inner = output[inner_start..end]
+                                .strip_suffix(quote)
+                                .unwrap_or(&output[inner_start..end]);
+                            (true, inner, end)
+                        } else {
+                            let end = token_end(&output, raw_start);
+                            (false, &output[raw_start..end], end)
+                        };
                     let matches_scheme = match scheme {
                         "bearer" => !inner.is_empty(),
                         "basic" => looks_credential_like(inner) || is_basic_auth_base64(inner),
@@ -1159,6 +1222,7 @@ fn looks_credential_like(value: &str) -> bool {
     let len = trimmed.len();
     let has_digit = trimmed.bytes().any(|byte| byte.is_ascii_digit());
     let has_alpha = trimmed.bytes().any(|byte| byte.is_ascii_alphabetic());
+    let is_numeric_code = len >= 4 && trimmed.bytes().all(|byte| byte.is_ascii_digit());
     let is_hex = len >= 12 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit());
     let is_long_token = len >= 14 && trimmed.bytes().all(is_base64_byte);
     let has_b64_punct = trimmed.bytes().any(|byte| matches!(byte, b'+' | b'='));
@@ -1167,7 +1231,12 @@ fn looks_credential_like(value: &str) -> bool {
         && trimmed
             .bytes()
             .all(|byte| byte == b'.' || is_base64_byte(byte));
-    is_long_token || is_hex || (has_digit && has_alpha) || has_b64_punct || has_jwt_dots
+    is_long_token
+        || is_hex
+        || is_numeric_code
+        || (has_digit && has_alpha)
+        || has_b64_punct
+        || has_jwt_dots
 }
 
 fn is_basic_auth_base64(value: &str) -> bool {
