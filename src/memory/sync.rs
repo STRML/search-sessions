@@ -11,7 +11,7 @@ use crate::claude_config_dirs;
 
 use super::db::{delete_session_turns, open_write};
 use super::parsers::{
-    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, classify_skip_reason, load_agy_summaries,
+    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, agy_session_id, classify_skip_reason, load_agy_summaries,
     load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file, parse_codex_file,
     parse_omp_file,
 };
@@ -83,8 +83,7 @@ fn agy_base_dirs() -> Vec<(String, PathBuf)> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            agy_isolated_launcher(&name)
-                .is_some()
+            (name.starts_with(".agy-") && agy_isolated_launcher(&name).is_some())
                 .then(|| (name, e.path().join(".gemini").join("antigravity-cli")))
         })
         .collect();
@@ -364,6 +363,22 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
         map.insert(row.0, row.1);
     }
     Ok(map)
+}
+
+fn expected_session_id(item: &DiscoveredFile) -> Option<String> {
+    (item.harness == Harness::Agy).then(|| agy_session_id(&item.profile, &item.native_hint))
+}
+
+fn drop_sessions(conn: &mut Connection, session_ids: &[String], fts_mode: FtsMode) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+    for sid in session_ids {
+        delete_session_turns(&tx, sid, fts_mode)?;
+        tx.execute("DELETE FROM sessions WHERE session_id = ?1", [sid])
+            .map_err(|e| format!("Failed to delete session {sid}: {e}"))?;
+    }
+    tx.commit().map_err(|e| format!("Failed to commit: {e}"))
 }
 
 fn commit_chunk(
@@ -715,6 +730,20 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
 
     let files_discovered = discovered.len();
 
+    // A file whose session id changed since it was indexed (an agy profile now namespaces its ids) is
+    // re-read from the start, and its rows under the old id are dropped.
+    let renamed_ids: Vec<String> = discovered
+        .iter()
+        .filter_map(|item| {
+            let wm = watermarks.get(item.path.to_string_lossy().as_ref())?;
+            let expected = expected_session_id(item)?;
+            (expected != wm.session_id).then(|| wm.session_id.clone())
+        })
+        .collect();
+    if !renamed_ids.is_empty() {
+        drop_sessions(&mut conn, &renamed_ids, args.fts_mode)?;
+    }
+
     // Filter out files whose (file_size, mtime_ns) match their recorded watermark
     let dirty: Vec<(&DiscoveredFile, Option<&Watermark>)> = discovered
         .par_iter()
@@ -724,6 +753,9 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
             let mtime_ns = mtime_to_ns(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
             let key = item.path.to_string_lossy();
             if let Some(wm) = watermarks.get(key.as_ref()) {
+                if expected_session_id(item).is_some_and(|id| id != wm.session_id) {
+                    return Some((item, None));
+                }
                 if wm.file_size == size && wm.mtime_ns == mtime_ns {
                     return None;
                 }
