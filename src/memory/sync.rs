@@ -311,7 +311,8 @@ fn lookup_watermark_session_id(
 /// (`config_dir`), preserving legacy `agy:<parent>` IDs when the parent was indexed before
 /// isolated-profile namespacing and routing default-profile children to `agy:.default:<parent>`
 /// when `agy:<parent>` is claimed by another profile. Mirrors `discover_files` transcript selection
-/// so a stale watermark for a deleted `transcript_full.jsonl` cannot override an active `transcript.jsonl`.
+/// so a stale watermark for a deleted `transcript_full.jsonl` cannot override an active `transcript.jsonl`,
+/// while still falling back to an indexed `transcript.jsonl` when `transcript_full.jsonl` is unindexed.
 fn resolve_agy_parent_session_id(
     config_dir: &Path,
     profile: &str,
@@ -333,6 +334,7 @@ fn resolve_agy_parent_session_id(
 
     let wm_sid = if full.is_file() {
         lookup_watermark_session_id(&full, watermarks)
+            .or_else(|| lookup_watermark_session_id(&compact, watermarks))
     } else if compact.is_file() {
         lookup_watermark_session_id(&compact, watermarks)
     } else {
@@ -602,9 +604,9 @@ fn find_agy_same_dir_sibling<'a>(
         let same_session = sib_wm.session_id == target_session_id;
         let same_default_fallback = agy_isolated_launcher(&item.profile).is_none()
             && sib_wm.session_id == agy_default_fallback_session_id(&item.native_hint);
-        let collided_legacy = collision_state.collided.contains(&sib_wm.session_id)
-            && agy_legacy_conv_id(&sib_wm.session_id) == Some(item.native_hint.as_str());
-        if !(same_session || same_default_fallback || collided_legacy) {
+        let same_legacy =
+            agy_legacy_conv_id(&sib_wm.session_id) == Some(item.native_hint.as_str());
+        if !(same_session || same_default_fallback || same_legacy) {
             continue;
         }
         let replace = best
@@ -698,7 +700,8 @@ fn commit_chunk(
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(session_id) DO UPDATE SET
                     project_path = CASE
-                        WHEN sessions.project_path IN ('', 'unknown') AND excluded.project_path NOT IN ('', 'unknown')
+                        WHEN (sessions.project_path = '' OR (sessions.project_path = 'unknown' AND sessions.resume_cmd NOT GLOB 'cd *'))
+                            AND ?17 = 1
                         THEN excluded.project_path
                         ELSE sessions.project_path
                     END,
@@ -738,8 +741,8 @@ fn commit_chunk(
                     END,
                     resume_cmd = CASE
                         WHEN sessions.resume_cmd = '' AND excluded.resume_cmd != '' THEN excluded.resume_cmd
-                        WHEN sessions.project_path IN ('', 'unknown')
-                            AND excluded.project_path NOT IN ('', 'unknown')
+                        WHEN (sessions.project_path = '' OR (sessions.project_path = 'unknown' AND sessions.resume_cmd NOT GLOB 'cd *'))
+                            AND ?17 = 1
                             AND excluded.resume_cmd != ''
                         THEN excluded.resume_cmd
                         ELSE sessions.resume_cmd
@@ -846,6 +849,12 @@ fn commit_chunk(
             .prepare_cached(
                 "UPDATE sessions SET parent_session_id = ?1
                  WHERE harness = 'agy' AND profile = ?2 AND parent_session_id = ?3",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut update_session_parent_meta = tx
+            .prepare_cached(
+                "UPDATE sessions SET is_subagent = ?1, parent_session_id = ?2 WHERE session_id = ?3",
             )
             .map_err(|e| e.to_string())?;
 
@@ -1165,6 +1174,17 @@ fn commit_chunk(
                         } else {
                             0
                         };
+                    let has_project_meta: i64 = if p.project_path.as_deref().is_some_and(|proj| {
+                        !proj.is_empty()
+                            && (proj != "unknown"
+                                || p.resume_cmd
+                                    .as_deref()
+                                    .is_some_and(|r| r.starts_with("cd ")))
+                    }) {
+                        1
+                    } else {
+                        0
+                    };
                     upsert_session
                         .execute(params![
                             session_id,
@@ -1183,9 +1203,22 @@ fn commit_chunk(
                             p.resume_cmd.as_deref().unwrap_or(""),
                             update_parent,
                             refresh_source_meta,
+                            has_project_meta,
                         ])
                         .map_err(|e| format!("upsert session {}: {e}", session_id))?;
                 }
+            } else if !p.full_replace
+                && p.skip_reason.is_none()
+                && authoritative_parent.contains(&p.source_path)
+                && prev.is_some_and(|w| !w.skipped && w.last_seq >= 0)
+            {
+                update_session_parent_meta
+                    .execute(params![
+                        if p.is_subagent { 1i64 } else { 0i64 },
+                        p.parent_session_id,
+                        session_id,
+                    ])
+                    .map_err(|e| format!("update parent metadata {}: {e}", session_id))?;
             }
 
             let skipped_flag: i64 = if p.skip_reason.is_some() { 1 } else { 0 };
@@ -1224,19 +1257,31 @@ fn commit_chunk(
                                 moved_agy_sessions.push(move_entry);
                             }
                         }
-                        if collided_agy_sessions.contains(&prev_wm.session_id)
+                        if (is_same_dir_upgrade
+                            || collided_agy_sessions.contains(&prev_wm.session_id))
                             && (!p.turns.is_empty() || p.skip_reason.is_some())
                         {
                             let remaining: i64 = count_all_watermarks
                                 .query_row([&prev_wm.session_id], |r| r.get(0))
                                 .map_err(|e| e.to_string())?;
                             if remaining == 0 {
-                                delete_session_turns(&tx, &prev_wm.session_id, fts_mode)?;
-                                delete_session_row
-                                    .execute([&prev_wm.session_id])
-                                    .map_err(|e| {
-                                        format!("delete orphaned session {}: {e}", prev_wm.session_id)
-                                    })?;
+                                let prev_sess_other_dir =
+                                    session_source_path(&tx, &prev_wm.session_id)?
+                                        .as_deref()
+                                        .is_some_and(|sp| !same_agy_conv_dir(sp, &p.source_path));
+                                if !prev_sess_other_dir
+                                    || collided_agy_sessions.contains(&prev_wm.session_id)
+                                {
+                                    delete_session_turns(&tx, &prev_wm.session_id, fts_mode)?;
+                                    delete_session_row
+                                        .execute([&prev_wm.session_id])
+                                        .map_err(|e| {
+                                            format!(
+                                                "delete orphaned session {}: {e}",
+                                                prev_wm.session_id
+                                            )
+                                        })?;
+                                }
                             }
                         }
                     }
@@ -1758,7 +1803,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         Harness::Agy => agy_summaries
                             .get(&item.config_dir)
                             .is_some_and(|m| m.contains_key(&item.native_hint)),
-                        Harness::Codex | Harness::Omp => p.full_replace,
+                        Harness::Codex | Harness::Omp => p.full_replace || p.is_subagent,
                     };
                     if has_parent_meta {
                         authoritative_parent.insert(p.source_path.clone());
