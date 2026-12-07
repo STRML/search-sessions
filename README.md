@@ -54,7 +54,7 @@ Read a hit by its session ID. `--from-seq` starts the window at a turn number:
 $ search-sessions read codex:0b9e7d52-5a41-4c0e-8f7a-93c1d2e4a6b8
 Session: codex:0b9e7d52-5a41-4c0e-8f7a-93c1d2e4a6b8 [codex / .codex]
 Project: /Users/demo/render-service  Branch: feat/cache  Turns: 2
-Resume:  cd /Users/demo/render-service && codex resume 0b9e7d52-5a41-4c0e-8f7a-93c1d2e4a6b8
+Resume:  cd '/Users/demo/render-service' && codex resume '0b9e7d52-5a41-4c0e-8f7a-93c1d2e4a6b8'
 ------------------------------------------------------------
 
 [seq=0 | 2026-11-21 12:00 | user]
@@ -79,7 +79,7 @@ Discovery runs against your home directory. A harness with no matching directory
 | OMP | `omp` | `~/.omp/agent/sessions` and `~/.omp/profiles/<name>/agent/sessions` |
 | agy | `agy` | `brain/<conversation>/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl` when the full log is missing) under `~/.gemini/antigravity-cli` and under each isolated `~/.agy-<name>/.gemini/antigravity-cli` home |
 
-Session IDs are `<harness>:<native id>`. An isolated agy profile adds its name: `agy:demo:<id>`.
+Session IDs are `<harness>:<native id>`. An isolated agy profile adds its name: `agy:demo:<id>`. If a default-profile agy conversation collides with an isolated profile's legacy `agy:<id>` entry, it uses `agy:.default:<id>`.
 
 `sync` also drops noise instead of indexing it: skill and hook boilerplate, system reminders, and automated review sessions. Subagent sessions are indexed but hidden from `list` and `fts` unless you pass `--include-subagents`.
 
@@ -161,7 +161,7 @@ $ search-sessions "WAL mode" --deep
       Date:     2026-11-20 10:00
       Snippet:  Two writers share one connection. Enable WAL mode and set busy_timeout=5000 on the export worker.
       Session:  6f1c2a90-3b7d-4e55-9a1e-0d2c8b7a4e11
-      Resume:   cd /Users/demo/billing-api && claude -r 6f1c2a90-3b7d-4e55-9a1e-0d2c8b7a4e11
+      Resume:   cd '/Users/demo/billing-api' && claude -r '6f1c2a90-3b7d-4e55-9a1e-0d2c8b7a4e11'
 
 ============================================================
 ```
