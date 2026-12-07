@@ -3129,3 +3129,252 @@ fn test_default_child_routes_and_repairs_to_fallback_parent_and_upgrades_cleanly
     assert_eq!(upg_wms, 1, "superseded compact watermark must be deleted");
     assert_fts_integrity(&db);
 }
+
+#[test]
+fn test_incremental_upsert_accepts_project_named_unknown_and_preserves_it() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let base = home.join(".gemini/antigravity-cli");
+    let logs = base.join("brain/conv-unk/.system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let full = logs.join("transcript_full.jsonl");
+    fs::write(
+        &full,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\nfirst_no_summary\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+
+    // 1. Index without conversation_summaries.db -> project_path='unknown', project-less resume_cmd.
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    assert_eq!(
+        agy_rows(&db),
+        vec![row("agy:conv-unk", "antigravity-cli", "unknown", "agy --conversation 'conv-unk'")]
+    );
+
+    // 2. Restore summary whose workspace is literally the relative directory "unknown" and append a turn.
+    let sconn = Connection::open(base.join("conversation_summaries.db")).unwrap();
+    sconn
+        .execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, agent_name TEXT, parent_conversation_id TEXT, last_modified_time TEXT)",
+            [],
+        )
+        .unwrap();
+    sconn
+        .execute(
+            "INSERT INTO conversation_summaries VALUES ('conv-unk', 'T', '[\"file://unknown\"]', '', '', '2026-12-01 10:01:00+00:00')",
+            [],
+        )
+        .unwrap();
+    append_agy_turn(home, ".gemini/antigravity-cli", "conv-unk", "second_with_unknown_dir");
+    sync_agy(home, &db);
+    assert_eq!(
+        agy_rows(&db),
+        vec![row(
+            "agy:conv-unk",
+            "antigravity-cli",
+            "unknown",
+            "cd 'unknown' && agy --conversation 'conv-unk'",
+        )]
+    );
+
+    // 3. A subsequent incremental update with a different workspace must NOT clobber the real 'unknown' project.
+    sconn
+        .execute(
+            "UPDATE conversation_summaries SET workspace_uris = '[\"file:///Users/test/other\"]' WHERE conversation_id = 'conv-unk'",
+            [],
+        )
+        .unwrap();
+    append_agy_turn(home, ".gemini/antigravity-cli", "conv-unk", "third_other_dir");
+    sync_agy(home, &db);
+    assert_eq!(
+        agy_rows(&db),
+        vec![row(
+            "agy:conv-unk",
+            "antigravity-cli",
+            "unknown",
+            "cd 'unknown' && agy --conversation 'conv-unk'",
+        )]
+    );
+}
+
+#[test]
+fn test_agy_parent_resolution_honors_explicitly_indexed_compact_when_full_unindexed() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let sigint = ".agy-sigint/.gemini/antigravity-cli";
+    let db = home.join("idx.sqlite");
+
+    // Parent has BOTH compact and full transcripts on disk, but only compact is indexed via --file-list under legacy ID.
+    write_agy_conv(home, sigint, "parent-fl", "transcript.jsonl", "/Users/test/kevin", "", "parent_fl_compact");
+    let full_path = home
+        .join(sigint)
+        .join("brain/parent-fl/.system_generated/logs/transcript_full.jsonl");
+    fs::write(
+        &full_path,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\nparent_fl_full_unindexed\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    let compact_path = home
+        .join(sigint)
+        .join("brain/parent-fl/.system_generated/logs/transcript.jsonl");
+
+    let list1 = home.join("list1.tsv");
+    fs::write(&list1, format!("agy\t.agy-sigint\t{}\n", compact_path.display())).unwrap();
+    let out1 = Command::new(bin())
+        .env("HOME", home)
+        .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list1.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "sync 1 failed: {}", String::from_utf8_lossy(&out1.stderr));
+    index_under_legacy_id(&db, "agy:sigint:parent-fl", "agy:parent-fl");
+
+    // Now sync a child via --file-list (full_path is still NOT in the file list / unindexed).
+    write_agy_conv(
+        home,
+        sigint,
+        "child-fl",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "parent-fl",
+        "child_fl_needle",
+    );
+    let child_path = home
+        .join(sigint)
+        .join("brain/child-fl/.system_generated/logs/transcript_full.jsonl");
+    let list2 = home.join("list2.tsv");
+    fs::write(&list2, format!("agy\t.agy-sigint\t{}\n", child_path.display())).unwrap();
+    let out2 = Command::new(bin())
+        .env("HOME", home)
+        .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list2.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "sync 2 failed: {}", String::from_utf8_lossy(&out2.stderr));
+
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-fl"),
+        (1, Some("agy:parent-fl".to_string())),
+        "child synced via --file-list must resolve to the explicitly indexed compact legacy parent"
+    );
+
+    // Conversely, when a full sync discovers and indexes `full_path` alongside a new child, the new child resolves to `full_path`'s namespaced ID.
+    write_agy_conv(
+        home,
+        sigint,
+        "child-fl-after",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "parent-fl",
+        "child_fl_after_needle",
+    );
+    sync_agy(home, &db);
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-fl-after"),
+        (1, Some("agy:sigint:parent-fl".to_string())),
+        "when full_path is discovered and indexed in the same sync, child must resolve to its namespaced ID"
+    );
+}
+
+#[test]
+fn test_codex_incremental_subagent_session_meta_marks_session_as_subagent() {
+    use std::io::Write;
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+    let db = base.join("codex_sub.sqlite");
+    let codex_dir = base.join(".codex/sessions/2026/12/01");
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    // Case 1: Appended subagent session_meta followed by a new user turn.
+    let file_with_turn = codex_dir.join("rollout-2026-12-01T10-00-00-sub-inc-1.jsonl");
+    fs::write(
+        &file_with_turn,
+        concat!(
+            "{\"timestamp\":\"2026-12-01T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sub-inc-1\",\"cwd\":\"/Users/test/codex\"}}\n",
+            "{\"timestamp\":\"2026-12-01T10:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"first_turn_sub_inc_1\"}]}}\n"
+        ),
+    )
+    .unwrap();
+
+    // Case 2: Appended standalone subagent session_meta with NO new turn.
+    let file_meta_only = codex_dir.join("rollout-2026-12-01T10-05-00-sub-inc-2.jsonl");
+    fs::write(
+        &file_meta_only,
+        concat!(
+            "{\"timestamp\":\"2026-12-01T10:05:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sub-inc-2\",\"cwd\":\"/Users/test/codex\"}}\n",
+            "{\"timestamp\":\"2026-12-01T10:05:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"first_turn_sub_inc_2\"}]}}\n"
+        ),
+    )
+    .unwrap();
+
+    let list = base.join("codex_sub.tsv");
+    fs::write(
+        &list,
+        format!(
+            "codex\t.codex\t{}\ncodex\t.codex\t{}\n",
+            file_with_turn.display(),
+            file_meta_only.display()
+        ),
+    )
+    .unwrap();
+    let run_sync = || {
+        let out = Command::new(bin())
+            .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    run_sync();
+    assert_eq!(agy_subagent_row(&db, "codex:sub-inc-1"), (0, None));
+    assert_eq!(agy_subagent_row(&db, "codex:sub-inc-2"), (0, None));
+
+    // Append subagent session_meta + turn to file 1, and standalone subagent session_meta to file 2.
+    {
+        let mut f1 = fs::OpenOptions::new().append(true).open(&file_with_turn).unwrap();
+        writeln!(
+            f1,
+            "{{\"timestamp\":\"2026-12-01T10:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"sub-inc-1\",\"thread_source\":\"subagent\"}}}}\n{{\"timestamp\":\"2026-12-01T10:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"second_turn_sub_inc_1\"}}]}}}}"
+        )
+        .unwrap();
+        let mut f2 = fs::OpenOptions::new().append(true).open(&file_meta_only).unwrap();
+        writeln!(
+            f2,
+            "{{\"timestamp\":\"2026-12-01T10:06:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"sub-inc-2\",\"thread_source\":\"subagent\"}}}}"
+        )
+        .unwrap();
+    }
+    run_sync();
+
+    assert_eq!(agy_subagent_row(&db, "codex:sub-inc-1"), (1, None));
+    assert_eq!(agy_subagent_row(&db, "codex:sub-inc-2"), (1, None));
+
+    // Default `list` hides both subagents; `--include-subagents` reveals both.
+    let default_list = Command::new(bin())
+        .args(["list", "--db", db.to_str().unwrap(), "--no-sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(default_list.status.success());
+    let dl: Value = serde_json::from_slice(&default_list.stdout).unwrap();
+    assert!(dl["sessions"].as_array().unwrap().is_empty());
+
+    let all_list = Command::new(bin())
+        .args(["list", "--db", db.to_str().unwrap(), "--no-sync", "--include-subagents", "--json"])
+        .output()
+        .unwrap();
+    assert!(all_list.status.success());
+    let al: Value = serde_json::from_slice(&all_list.stdout).unwrap();
+    assert_eq!(al["sessions"].as_array().unwrap().len(), 2);
+
+    // Subsequent incremental turn without session_meta must NOT clear is_subagent.
+    {
+        let mut f1 = fs::OpenOptions::new().append(true).open(&file_with_turn).unwrap();
+        writeln!(
+            f1,
+            "{{\"timestamp\":\"2026-12-01T10:02:00Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"third_turn_sub_inc_1\"}}]}}}}"
+        )
+        .unwrap();
+    }
+    run_sync();
+    assert_eq!(agy_subagent_row(&db, "codex:sub-inc-1"), (1, None));
+    assert_fts_integrity(&db);
+}

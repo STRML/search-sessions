@@ -307,11 +307,17 @@ fn lookup_watermark_session_id(
     None
 }
 
+fn normalize_path_for_lookup(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Resolve an agy child's `parent_session_id` through the parent's watermark in the same profile
 /// (`config_dir`), preserving legacy `agy:<parent>` IDs when the parent was indexed before
 /// isolated-profile namespacing and routing default-profile children to `agy:.default:<parent>`
 /// when `agy:<parent>` is claimed by another profile. Mirrors `discover_files` transcript selection
-/// so a stale watermark for a deleted `transcript_full.jsonl` cannot override an active `transcript.jsonl`.
+/// so a stale watermark for a deleted `transcript_full.jsonl` cannot override an active `transcript.jsonl`,
+/// while still honoring an indexed `transcript.jsonl` when an unindexed `transcript_full.jsonl` is
+/// not being synced in this run (e.g. `--file-list`).
 fn resolve_agy_parent_session_id(
     config_dir: &Path,
     profile: &str,
@@ -319,6 +325,7 @@ fn resolve_agy_parent_session_id(
     watermarks: &HashMap<String, Watermark>,
     collision_state: &AgyCollisionState,
     remapped_parents: &HashMap<(String, String), String>,
+    discovered_agy_paths: &HashSet<PathBuf>,
 ) -> String {
     if !valid_agy_conv_id(parent_conv_id) {
         return agy_session_id(profile, parent_conv_id);
@@ -332,7 +339,15 @@ fn resolve_agy_parent_session_id(
     let compact = logs.join("transcript.jsonl");
 
     let wm_sid = if full.is_file() {
-        lookup_watermark_session_id(&full, watermarks)
+        lookup_watermark_session_id(&full, watermarks).or_else(|| {
+            let full_being_indexed =
+                discovered_agy_paths.contains(&normalize_path_for_lookup(&full));
+            if full_being_indexed && agy_isolated_launcher(profile).is_some() {
+                None
+            } else {
+                lookup_watermark_session_id(&compact, watermarks)
+            }
+        })
     } else if compact.is_file() {
         lookup_watermark_session_id(&compact, watermarks)
     } else {
@@ -698,7 +713,8 @@ fn commit_chunk(
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(session_id) DO UPDATE SET
                     project_path = CASE
-                        WHEN sessions.project_path IN ('', 'unknown') AND excluded.project_path NOT IN ('', 'unknown')
+                        WHEN (sessions.project_path = '' OR (sessions.project_path = 'unknown' AND sessions.resume_cmd NOT GLOB 'cd *'))
+                            AND ?17 = 1
                         THEN excluded.project_path
                         ELSE sessions.project_path
                     END,
@@ -738,8 +754,8 @@ fn commit_chunk(
                     END,
                     resume_cmd = CASE
                         WHEN sessions.resume_cmd = '' AND excluded.resume_cmd != '' THEN excluded.resume_cmd
-                        WHEN sessions.project_path IN ('', 'unknown')
-                            AND excluded.project_path NOT IN ('', 'unknown')
+                        WHEN (sessions.project_path = '' OR (sessions.project_path = 'unknown' AND sessions.resume_cmd NOT GLOB 'cd *'))
+                            AND ?17 = 1
                             AND excluded.resume_cmd != ''
                         THEN excluded.resume_cmd
                         ELSE sessions.resume_cmd
@@ -847,6 +863,10 @@ fn commit_chunk(
                 "UPDATE sessions SET parent_session_id = ?1
                  WHERE harness = 'agy' AND profile = ?2 AND parent_session_id = ?3",
             )
+            .map_err(|e| e.to_string())?;
+
+        let mut mark_session_subagent = tx
+            .prepare_cached("UPDATE sessions SET is_subagent = 1 WHERE session_id = ?1")
             .map_err(|e| e.to_string())?;
 
         // Process accepted departing full-replace patches before remaining ones so a co-owner
@@ -1165,6 +1185,17 @@ fn commit_chunk(
                         } else {
                             0
                         };
+                    let has_project_meta: i64 = if p.project_path.as_deref().is_some_and(|proj| {
+                        !proj.is_empty()
+                            && (proj != "unknown"
+                                || p.resume_cmd
+                                    .as_deref()
+                                    .is_some_and(|r| r.starts_with("cd ")))
+                    }) {
+                        1
+                    } else {
+                        0
+                    };
                     upsert_session
                         .execute(params![
                             session_id,
@@ -1183,9 +1214,18 @@ fn commit_chunk(
                             p.resume_cmd.as_deref().unwrap_or(""),
                             update_parent,
                             refresh_source_meta,
+                            has_project_meta,
                         ])
                         .map_err(|e| format!("upsert session {}: {e}", session_id))?;
                 }
+            } else if !p.full_replace
+                && p.skip_reason.is_none()
+                && p.is_subagent
+                && prev.is_some_and(|w| !w.skipped && w.last_seq >= 0)
+            {
+                mark_session_subagent
+                    .execute([&session_id])
+                    .map_err(|e| format!("mark subagent {}: {e}", session_id))?;
             }
 
             let skipped_flag: i64 = if p.skip_reason.is_some() { 1 } else { 0 };
@@ -1515,11 +1555,15 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         HashMap::new()
     };
     let mut agy_summaries: HashMap<PathBuf, HashMap<String, AgySummary>> = HashMap::new();
+    let mut discovered_agy_paths: HashSet<PathBuf> = HashSet::new();
     if has_dirty_agy {
         for (d, _, _, _) in dirty.iter().filter(|(d, _, _, _)| d.harness == Harness::Agy) {
             agy_summaries
                 .entry(d.config_dir.clone())
                 .or_insert_with(|| load_agy_summaries(&d.config_dir));
+        }
+        for d in discovered.iter().filter(|d| d.harness == Harness::Agy) {
+            discovered_agy_paths.insert(normalize_path_for_lookup(&d.path));
         }
     }
     let no_agy_summaries = HashMap::new();
@@ -1689,6 +1733,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                             &watermarks,
                             &agy_collision,
                             &remapped_agy_parents,
+                            &discovered_agy_paths,
                         ));
                     }
                 } else if let Some(w) = wm
@@ -1758,7 +1803,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         Harness::Agy => agy_summaries
                             .get(&item.config_dir)
                             .is_some_and(|m| m.contains_key(&item.native_hint)),
-                        Harness::Codex | Harness::Omp => p.full_replace,
+                        Harness::Codex | Harness::Omp => p.full_replace || p.is_subagent,
                     };
                     if has_parent_meta {
                         authoritative_parent.insert(p.source_path.clone());
@@ -1851,12 +1896,21 @@ mod tests {
         let mut wms = HashMap::new();
         let collision = AgyCollisionState::default();
         let remapped = HashMap::new();
+        let discovered = HashSet::new();
         wms.insert(
             logs.join("transcript.jsonl").to_string_lossy().into_owned(),
             dummy_watermark("agy:parent-compact-id"),
         );
         assert_eq!(
-            resolve_agy_parent_session_id(cfg, ".agy-sigint", "parent-1", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                cfg,
+                ".agy-sigint",
+                "parent-1",
+                &wms,
+                &collision,
+                &remapped,
+                &discovered,
+            ),
             "agy:parent-compact-id"
         );
 
@@ -1867,7 +1921,15 @@ mod tests {
             dummy_watermark("agy:parent-full-id"),
         );
         assert_eq!(
-            resolve_agy_parent_session_id(cfg, ".agy-sigint", "parent-1", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                cfg,
+                ".agy-sigint",
+                "parent-1",
+                &wms,
+                &collision,
+                &remapped,
+                &discovered,
+            ),
             "agy:parent-full-id"
         );
     }
@@ -1879,6 +1941,7 @@ mod tests {
         let mut wms = HashMap::new();
         let collision = AgyCollisionState::default();
         let remapped = HashMap::new();
+        let discovered = HashSet::new();
         // Even if the raw joined path were present in watermarks, invalid conv ids must never be looked up.
         let joined = cfg
             .join("brain")
@@ -1890,11 +1953,27 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_agy_parent_session_id(cfg, ".agy-sigint", traversal, &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                cfg,
+                ".agy-sigint",
+                traversal,
+                &wms,
+                &collision,
+                &remapped,
+                &discovered,
+            ),
             format!("agy:sigint:{traversal}")
         );
         assert_eq!(
-            resolve_agy_parent_session_id(cfg, ".agy-sigint", "bad:id", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                cfg,
+                ".agy-sigint",
+                "bad:id",
+                &wms,
+                &collision,
+                &remapped,
+                &discovered,
+            ),
             "agy:sigint:bad:id"
         );
     }
@@ -1906,6 +1985,7 @@ mod tests {
         let mut wms = HashMap::new();
         let collision = AgyCollisionState::default();
         let remapped = HashMap::new();
+        let discovered = HashSet::new();
         wms.insert(
             default_cfg
                 .join("brain/parent-2/.system_generated/logs/transcript_full.jsonl")
@@ -1915,7 +1995,15 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_agy_parent_session_id(sigint_cfg, ".agy-sigint", "parent-2", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                sigint_cfg,
+                ".agy-sigint",
+                "parent-2",
+                &wms,
+                &collision,
+                &remapped,
+                &discovered,
+            ),
             "agy:sigint:parent-2"
         );
     }
@@ -1930,9 +2018,18 @@ mod tests {
             .owners
             .insert("agy:parent-3".to_string(), vec![sigint_path.to_string()]);
         let remapped = HashMap::new();
+        let discovered = HashSet::new();
 
         assert_eq!(
-            resolve_agy_parent_session_id(default_cfg, "antigravity-cli", "parent-3", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                default_cfg,
+                "antigravity-cli",
+                "parent-3",
+                &wms,
+                &collision,
+                &remapped,
+                &discovered,
+            ),
             "agy:.default:parent-3"
         );
     }
