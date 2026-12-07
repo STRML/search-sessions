@@ -277,11 +277,13 @@ fn e2e_issue_20_pointer_titles_keep_ordinary_words_and_withhold_tokens() {
     assert!(!token_out.contains("title withheld"), "{token_out}");
 
     let secret_home = setup_empty_hook_home();
+    let short_basic = ["Basic ", "dT", "pw"].concat();
     let secret_tokens = [
         ["glpat-", "abcdefghij1234567890"].concat(),
         ["npm_", "abcdefghijklmnop1234"].concat(),
         ["hf_", "abcdefghij1234567890"].concat(),
         ["shpat_", "abcdefghij1234567890"].concat(),
+        short_basic,
     ];
     for (idx, token) in secret_tokens.iter().enumerate() {
         add_session_turn(
@@ -312,4 +314,10 @@ fn e2e_issue_20_pointer_titles_keep_ordinary_words_and_withhold_tokens() {
             "secret token {token} leaked: {secret_out}"
         );
     }
+    let withheld_count = secret_out.matches("title withheld").count();
+    assert_eq!(
+        withheld_count,
+        secret_tokens.len(),
+        "every secret fixture (including short Basic auth) must be withheld: {secret_out}"
+    );
 }

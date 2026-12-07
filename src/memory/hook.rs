@@ -852,7 +852,12 @@ fn redact(input: &str, long_runs: bool) -> String {
                 if let Some(value_start) = value_start {
                     let value_end = token_end(&output, value_start);
                     let value = &output[value_start..value_end];
-                    if scheme == "bearer" || looks_credential_like(value) {
+                    let matches_scheme = match scheme {
+                        "bearer" => true,
+                        "basic" => looks_credential_like(value) || is_basic_auth_base64(value),
+                        _ => looks_credential_like(value),
+                    };
+                    if matches_scheme {
                         ranges.push((value_start, value_end));
                     }
                 }
@@ -970,6 +975,51 @@ fn looks_credential_like(value: &str) -> bool {
     let has_upper = trimmed.bytes().any(|byte| byte.is_ascii_uppercase());
     let has_lower = trimmed.bytes().any(|byte| byte.is_ascii_lowercase());
     len >= 16 || has_digit || has_token_punct || (len >= 8 && has_upper && has_lower)
+}
+
+fn is_basic_auth_base64(value: &str) -> bool {
+    let trimmed = value.trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let mut decoded = Vec::with_capacity((bytes.len() / 4) * 3);
+    let mut seen_pad = false;
+    for chunk in bytes.chunks_exact(4) {
+        if seen_pad {
+            return false;
+        }
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if i < 2 || (i == 2 && chunk[3] != b'=') {
+                    return false;
+                }
+                pad += 1;
+                seen_pad = true;
+            } else if pad > 0 {
+                return false;
+            } else {
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return false,
+                };
+            }
+        }
+        decoded.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            decoded.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad == 0 {
+            decoded.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    decoded.contains(&b':')
 }
 
 fn is_base64_byte(byte: u8) -> bool {
@@ -1223,6 +1273,11 @@ mod tests {
         assert!(super::has_credential_marker(&format!(
             "Basic {mixed_basic}"
         )));
+        let short_basic = ["dT", "pw"].concat();
+        assert!(super::has_credential_marker(&format!(
+            "Basic {short_basic}"
+        )));
+        assert!(!redact_secrets(&format!("Basic {short_basic}")).contains(&short_basic));
     }
 
     #[test]
