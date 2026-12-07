@@ -1455,4 +1455,58 @@ fn test_legacy_unquoted_resume_cmds_sanitized_on_read_and_migrated_on_sync() {
         )
         .unwrap();
     assert_eq!(stored_after, expected_quoted);
+
+    // 3. Incremental append when conversation_summaries.db is temporarily unavailable must NOT
+    //    overwrite the existing `cd '<project>' && ...` resume_cmd with a project-less fallback.
+    fs::remove_file(home.join(".agy-sigint/.gemini/antigravity-cli/conversation_summaries.db"))
+        .unwrap();
+    append_agy_turn(
+        &home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-legacy-1",
+        "after_missing_summary_needle",
+    );
+    sync_agy(&home, &db);
+    let stored_after_append: String = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT resume_cmd FROM sessions WHERE session_id = 'agy:sigint:conv-legacy-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_after_append, expected_quoted);
+
+    // 4. Migration preserves a literal relative cwd named `unknown` (stored resume_cmd starts
+    //    with `cd `) while keeping missing-project `unknown` rows project-less.
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM meta WHERE key = 'resume_cmd_version'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (session_id, harness, profile, project_path, git_branch, title, started_at, updated_at, turn_count, is_subagent, parent_session_id, preview, source_path, resume_cmd)
+             VALUES ('agy:conv-lit-unknown', 'agy', 'antigravity-cli', 'unknown', '', '', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z', 1, 0, NULL, '', '/tmp/a', 'cd unknown && agy --conversation conv-lit-unknown'),
+                    ('agy:conv-missing-proj', 'agy', 'antigravity-cli', 'unknown', '', '', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z', 1, 0, NULL, '', '/tmp/b', 'agy --conversation conv-missing-proj')",
+            [],
+        )
+        .unwrap();
+    }
+    sync_agy(&home, &db);
+    let conn = Connection::open(&db).unwrap();
+    let lit_cmd: String = conn
+        .query_row(
+            "SELECT resume_cmd FROM sessions WHERE session_id = 'agy:conv-lit-unknown'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let missing_cmd: String = conn
+        .query_row(
+            "SELECT resume_cmd FROM sessions WHERE session_id = 'agy:conv-missing-proj'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(lit_cmd, "cd 'unknown' && agy --conversation 'conv-lit-unknown'");
+    assert_eq!(missing_cmd, "agy --conversation 'conv-missing-proj'");
 }

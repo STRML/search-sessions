@@ -226,7 +226,7 @@ fn safe_resume_cmd(
         return stored;
     }
     Harness::from_str_opt(harness)
-        .map(|h| build_session_resume_cmd(h, session_id, profile, project_path))
+        .map(|h| build_session_resume_cmd(h, session_id, profile, project_path, &stored))
         .unwrap_or_default()
 }
 
@@ -234,34 +234,41 @@ fn migrate_resume_cmds_if_needed(conn: &Connection) -> Result<(), String> {
     if is_resume_cmd_migrated(conn) {
         return Ok(());
     }
-    let rows: Vec<(String, String, String, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT session_id, harness, profile, project_path FROM sessions")
-            .map_err(|e| format!("Failed to scan sessions for resume_cmd migration: {e}"))?;
-        let mapped = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(|e| format!("Failed to query sessions for resume_cmd migration: {e}"))?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Failed to read session row for resume_cmd migration: {e}"))?
-    };
 
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| format!("Failed to begin resume_cmd migration: {e}"))?;
     let res: Result<(), String> = (|| {
+        // Re-check inside the write transaction so two concurrent syncs cannot overwrite newer
+        // rows using a stale pre-transaction snapshot.
+        if is_resume_cmd_migrated(conn) {
+            return Ok(());
+        }
+        let rows: Vec<(String, String, String, String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT session_id, harness, profile, project_path, resume_cmd FROM sessions")
+                .map_err(|e| format!("Failed to scan sessions for resume_cmd migration: {e}"))?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|e| format!("Failed to query sessions for resume_cmd migration: {e}"))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read session row for resume_cmd migration: {e}"))?
+        };
+
         let mut upd = conn
             .prepare_cached("UPDATE sessions SET resume_cmd = ?1 WHERE session_id = ?2")
             .map_err(|e| e.to_string())?;
-        for (sid, harness, profile, proj) in rows {
+        for (sid, harness, profile, proj, stored) in rows {
             let quoted = Harness::from_str_opt(&harness)
-                .map(|h| build_session_resume_cmd(h, &sid, &profile, &proj))
+                .map(|h| build_session_resume_cmd(h, &sid, &profile, &proj, &stored))
                 .unwrap_or_default();
             upd.execute(params![quoted, sid])
                 .map_err(|e| format!("Failed to migrate resume_cmd for {sid}: {e}"))?;
@@ -419,14 +426,14 @@ pub fn run_list(args: ListArgs) -> Result<(), String> {
     let sql = format!(
         "SELECT session_id, harness, profile, project_path, git_branch, title,
                 started_at, updated_at, turn_count, is_subagent, parent_session_id,
-                preview, resume_cmd
+                preview, resume_cmd,
+                EXISTS(SELECT 1 FROM meta WHERE key = 'resume_cmd_version' AND value = '{RESUME_CMD_VERSION}')
          FROM sessions
          {where_sql}
          ORDER BY updated_at DESC
          LIMIT ? OFFSET ?"
     );
 
-    let resume_migrated = is_resume_cmd_migrated(&conn);
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("Failed to prepare list query: {e}"))?;
@@ -437,6 +444,7 @@ pub fn run_list(args: ListArgs) -> Result<(), String> {
             let profile: String = r.get(2)?;
             let project_path: String = r.get(3)?;
             let raw_resume: String = r.get(12)?;
+            let resume_migrated = r.get::<_, i64>(13)? != 0;
             let resume_cmd = safe_resume_cmd(
                 resume_migrated,
                 raw_resume,
@@ -797,7 +805,8 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
             {score_expr} AS score,
             {snippet_expr} AS snippet,
             s.resume_cmd,
-            s.profile
+            s.profile,
+            EXISTS(SELECT 1 FROM meta WHERE key = 'resume_cmd_version' AND value = '{RESUME_CMD_VERSION}')
          FROM turns_fts
          JOIN turns t ON t.id = turns_fts.rowid
          JOIN sessions s ON s.session_id = t.session_id
@@ -807,7 +816,6 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
         where_clauses.join(" AND ")
     );
 
-    let resume_migrated = is_resume_cmd_migrated(&conn);
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("FTS5 query error (check MATCH syntax): {e}"))?;
@@ -821,6 +829,7 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
             let raw_snippet: String = r.get(10)?;
             let raw_resume: String = r.get(11)?;
             let profile: String = r.get(12)?;
+            let resume_migrated = r.get::<_, i64>(13)? != 0;
             let resume_cmd = if verbose {
                 let cmd = safe_resume_cmd(
                     resume_migrated,
@@ -1023,10 +1032,13 @@ pub fn run_read(args: ReadArgs) -> Result<(), String> {
 
     let meta = conn
         .query_row(
-            "SELECT harness, profile, project_path, git_branch, title,
-                    started_at, updated_at, turn_count, is_subagent,
-                    parent_session_id, source_path, resume_cmd
-             FROM sessions WHERE session_id = ?1",
+            &format!(
+                "SELECT harness, profile, project_path, git_branch, title,
+                        started_at, updated_at, turn_count, is_subagent,
+                        parent_session_id, source_path, resume_cmd,
+                        EXISTS(SELECT 1 FROM meta WHERE key = 'resume_cmd_version' AND value = '{RESUME_CMD_VERSION}')
+                 FROM sessions WHERE session_id = ?1"
+            ),
             [&session_id],
             |r| {
                 Ok((
@@ -1042,6 +1054,7 @@ pub fn run_read(args: ReadArgs) -> Result<(), String> {
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
+                    r.get::<_, i64>(12)? != 0,
                 ))
             },
         )
@@ -1116,9 +1129,8 @@ pub fn run_read(args: ReadArgs) -> Result<(), String> {
         });
     }
 
-    let resume_migrated = is_resume_cmd_migrated(&conn);
     let resume_cmd = safe_resume_cmd(
-        resume_migrated,
+        meta.12,
         meta.11,
         &meta.0,
         &session_id,

@@ -1420,13 +1420,17 @@ pub fn agy_session_id(profile: &str, conv_id: &str) -> String {
 
 /// Build a shell-quoted resume command from persisted session columns (used to migrate
 /// pre-quoting databases and sanitize read-only queries against unmigrated databases).
+/// When `project_path == "unknown"`, `stored_resume_cmd` disambiguates a real relative directory
+/// named `unknown` (`cd ...`) from the missing-project sentinel.
 pub fn build_session_resume_cmd(
     harness: Harness,
     session_id: &str,
     profile: &str,
     project_path: &str,
+    stored_resume_cmd: &str,
 ) -> String {
-    let has_project = !project_path.is_empty() && project_path != "unknown";
+    let has_project = !project_path.is_empty()
+        && (project_path != "unknown" || stored_resume_cmd.starts_with("cd "));
     match harness {
         Harness::Claude => {
             if !has_project {
