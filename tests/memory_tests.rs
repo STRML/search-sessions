@@ -2520,3 +2520,612 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
     assert_eq!(prune_j["sessions_pruned"], 1);
     assert_fts_integrity(&db);
 }
+
+fn seed_shared_agy_watermark(
+    db: &std::path::Path,
+    path: &std::path::Path,
+    session_id: &str,
+) {
+    let meta = fs::metadata(path).unwrap();
+    let file_size = meta.len() as i64;
+    let mtime_ns = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let conn = Connection::open(db).unwrap();
+    conn.execute(
+        "INSERT INTO sync_watermarks (source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason)
+         VALUES (?1, 'agy', ?2, ?3, ?4, ?3, 0, 0, '')",
+        rusqlite::params![path.to_string_lossy().as_ref(), session_id, file_size, mtime_ns],
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_legacy_agy_id_collision_new_default_gets_fallback_id() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(
+        home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/kevin",
+        "sigint_legacy_needle_long",
+    );
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:conv-1", "agy:conv-1");
+
+    // Add default profile conversation with the same conversation id plus a default child pointing to it
+    write_agy_profile(
+        home,
+        ".gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/main",
+        "default_new_needle_long",
+    );
+    write_agy_conv(
+        home,
+        ".gemini/antigravity-cli",
+        "child-def-1",
+        "transcript_full.jsonl",
+        "/Users/test/main",
+        "conv-1",
+        "default_child_needle_long",
+    );
+    sync_agy(home, &db);
+
+    let expected_rows = vec![
+        row(
+            "agy:.default:conv-1",
+            "antigravity-cli",
+            "/Users/test/main",
+            "cd '/Users/test/main' && agy --conversation 'conv-1'",
+        ),
+        row(
+            "agy:child-def-1",
+            "antigravity-cli",
+            "/Users/test/main",
+            "cd '/Users/test/main' && agy --conversation 'child-def-1'",
+        ),
+        row(
+            "agy:conv-1",
+            ".agy-sigint",
+            "/Users/test/kevin",
+            "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-1'",
+        ),
+    ];
+    assert_eq!(agy_rows(&db), expected_rows);
+    assert_eq!(
+        agy_subagent_row(&db, "agy:child-def-1"),
+        (1, Some("agy:.default:conv-1".to_string()))
+    );
+    assert_eq!(sessions_matching(&db, "sigint_legacy_needle_long"), vec!["agy:conv-1"]);
+    assert_eq!(sessions_matching(&db, "default_new_needle_long"), vec!["agy:.default:conv-1"]);
+    assert_fts_integrity(&db);
+
+    // CLI read on the fallback id returns the right metadata and quoted resume command
+    let read_out = Command::new(bin())
+        .env("HOME", home)
+        .args(["read", "--db", db.to_str().unwrap(), "--no-sync", "--json", "agy:.default:conv-1"])
+        .output()
+        .unwrap();
+    assert!(read_out.status.success(), "read failed: {}", String::from_utf8_lossy(&read_out.stderr));
+    let read_json: Value = serde_json::from_slice(&read_out.stdout).unwrap();
+    assert_eq!(read_json["session_id"], "agy:.default:conv-1");
+    assert_eq!(read_json["resume_cmd"], "cd '/Users/test/main' && agy --conversation 'conv-1'");
+
+    // Re-syncing is idempotent
+    sync_agy(home, &db);
+    assert_eq!(agy_rows(&db), expected_rows);
+    assert_eq!(sessions_matching(&db, "sigint_legacy_needle_long"), vec!["agy:conv-1"]);
+    assert_eq!(sessions_matching(&db, "default_new_needle_long"), vec!["agy:.default:conv-1"]);
+
+    // Shrinking/rewriting default file must not touch isolated profile's turns
+    let default_path = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    fs::write(
+        &default_path,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-03T10:00:00Z\",\"content\":\"<USER_REQUEST>\\ndef_shrunk\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    sync_agy(home, &db);
+    assert!(sessions_matching(&db, "default_new_needle_long").is_empty());
+    assert_eq!(sessions_matching(&db, "def_shrunk"), vec!["agy:.default:conv-1"]);
+    assert_eq!(sessions_matching(&db, "sigint_legacy_needle_long"), vec!["agy:conv-1"]);
+    assert_fts_integrity(&db);
+
+    // Shrinking/rewriting isolated file must not touch default profile's turns
+    let sigint_path = home.join(".agy-sigint/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    fs::write(
+        &sigint_path,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-03T11:00:00Z\",\"content\":\"<USER_REQUEST>\\nsig_shrunk\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    sync_agy(home, &db);
+    assert!(sessions_matching(&db, "sigint_legacy_needle_long").is_empty());
+    assert_eq!(sessions_matching(&db, "sig_shrunk"), vec!["agy:conv-1"]);
+    assert_eq!(sessions_matching(&db, "def_shrunk"), vec!["agy:.default:conv-1"]);
+    assert_fts_integrity(&db);
+}
+
+#[test]
+fn test_legacy_agy_id_already_collided_splits_both_profiles_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let sigint = ".agy-sigint/.gemini/antigravity-cli";
+    write_agy_conv(
+        home,
+        sigint,
+        "conv-1",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "sigint-root",
+        "sigint_shared_needle",
+    );
+    write_agy_conv(
+        home,
+        sigint,
+        "child-sig-1",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "conv-1",
+        "sigint_child_needle",
+    );
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:conv-1", "agy:conv-1");
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE sessions SET parent_session_id = 'agy:conv-1' WHERE session_id = 'agy:sigint:child-sig-1'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Seed pre-existing collided state: default file exists on disk with an up-to-date watermark
+    // ALSO pointing to `agy:conv-1`, while `sessions` holds `.agy-sigint`'s metadata (including subagent fields).
+    write_agy_profile(
+        home,
+        ".gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/main",
+        "default_shared_needle",
+    );
+    let default_path = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    seed_shared_agy_watermark(&db, &default_path, "agy:conv-1");
+
+    // Sync WITHOUT modifying either file's size or mtime
+    sync_agy(home, &db);
+
+    assert_eq!(
+        agy_rows(&db),
+        vec![
+            row(
+                "agy:conv-1",
+                "antigravity-cli",
+                "/Users/test/main",
+                "cd '/Users/test/main' && agy --conversation 'conv-1'",
+            ),
+            row(
+                "agy:sigint:child-sig-1",
+                ".agy-sigint",
+                "/Users/test/kevin",
+                "cd '/Users/test/kevin' && agy-sigint --conversation 'child-sig-1'",
+            ),
+            row(
+                "agy:sigint:conv-1",
+                ".agy-sigint",
+                "/Users/test/kevin",
+                "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-1'",
+            ),
+        ]
+    );
+
+    // Verify no stale `.agy-sigint` metadata (including subagent flag/parent) lingers on `agy:conv-1`
+    let conn = Connection::open(&db).unwrap();
+    let (src, preview): (String, String) = conn
+        .query_row(
+            "SELECT source_path, preview FROM sessions WHERE session_id = 'agy:conv-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(src, default_path.to_string_lossy());
+    assert!(preview.contains("default_shared_needle"), "stale preview: {preview}");
+    assert_eq!(agy_subagent_row(&db, "agy:conv-1"), (0, None));
+
+    // Existing unchanged `.agy-sigint` child's parent_session_id followed the parent split
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-sig-1"),
+        (1, Some("agy:sigint:conv-1".to_string()))
+    );
+
+    assert_eq!(sessions_matching(&db, "sigint_shared_needle"), vec!["agy:sigint:conv-1"]);
+    assert_eq!(sessions_matching(&db, "default_shared_needle"), vec!["agy:conv-1"]);
+    assert_fts_integrity(&db);
+}
+
+#[test]
+fn test_legacy_agy_id_collided_missing_isolated_preserves_turns_and_redirects_default() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(
+        home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/kevin",
+        "sigint_preserved_needle",
+    );
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:conv-1", "agy:conv-1");
+
+    write_agy_profile(
+        home,
+        ".gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/main",
+        "default_redirected_needle",
+    );
+    let default_path = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    seed_shared_agy_watermark(&db, &default_path, "agy:conv-1");
+
+    // Delete isolated profile's file before syncing so it cannot split off `agy:conv-1`
+    let sigint_path = home.join(".agy-sigint/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    fs::remove_file(&sigint_path).unwrap();
+
+    sync_agy(home, &db);
+
+    let expected_rows = vec![
+        row(
+            "agy:.default:conv-1",
+            "antigravity-cli",
+            "/Users/test/main",
+            "cd '/Users/test/main' && agy --conversation 'conv-1'",
+        ),
+        row(
+            "agy:conv-1",
+            ".agy-sigint",
+            "/Users/test/kevin",
+            "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-1'",
+        ),
+    ];
+    assert_eq!(agy_rows(&db), expected_rows);
+    assert_eq!(sessions_matching(&db, "sigint_preserved_needle"), vec!["agy:conv-1"]);
+    assert_eq!(sessions_matching(&db, "default_redirected_needle"), vec!["agy:.default:conv-1"]);
+    assert_fts_integrity(&db);
+
+    // Re-syncing stays stable
+    sync_agy(home, &db);
+    assert_eq!(agy_rows(&db), expected_rows);
+    assert_eq!(sessions_matching(&db, "sigint_preserved_needle"), vec!["agy:conv-1"]);
+    assert_eq!(sessions_matching(&db, "default_redirected_needle"), vec!["agy:.default:conv-1"]);
+}
+
+#[test]
+fn test_agy_same_conversation_transcript_upgrade_keeps_session_id() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let base = home.join(".gemini/antigravity-cli");
+    let logs = base.join("brain/conv-9/.system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        logs.join("transcript.jsonl"),
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\ncompact_turn_needle\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    let conn = Connection::open(base.join("conversation_summaries.db")).unwrap();
+    conn.execute(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, agent_name TEXT, parent_conversation_id TEXT, last_modified_time TEXT)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES ('conv-9', 'T', '[\"file:///Users/test/main\"]', '', '', '2026-12-01 10:00:01+00:00')",
+        [],
+    )
+    .unwrap();
+
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    assert_eq!(sessions_matching(&db, "compact_turn_needle"), vec!["agy:conv-9"]);
+
+    // Malformed full transcript in the same dir must be refused without wiping compact turns
+    let full_path = logs.join("transcript_full.jsonl");
+    fs::write(
+        &full_path,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\npartial_bad\\n</USER_REQUEST>\"}\n{{{broken\n",
+    )
+    .unwrap();
+    let bad_out = Command::new(bin())
+        .env("HOME", home)
+        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
+        .output()
+        .unwrap();
+    assert!(bad_out.status.success());
+    let bad_j: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bad_j["files_errored"], 1);
+    assert_eq!(sessions_matching(&db, "compact_turn_needle"), vec!["agy:conv-9"]);
+    assert!(sessions_matching(&db, "partial_bad").is_empty());
+
+    // Valid full transcript in the SAME logs/ directory upgrades cleanly
+    fs::write(
+        &full_path,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\nfull_transcript_needle\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    sync_agy(home, &db);
+
+    assert_eq!(
+        agy_rows(&db),
+        vec![row(
+            "agy:conv-9",
+            "antigravity-cli",
+            "/Users/test/main",
+            "cd '/Users/test/main' && agy --conversation 'conv-9'",
+        )]
+    );
+    assert!(sessions_matching(&db, "compact_turn_needle").is_empty());
+    assert_eq!(sessions_matching(&db, "full_transcript_needle"), vec!["agy:conv-9"]);
+
+    let idx_conn = Connection::open(&db).unwrap();
+    let (sess_src, wm_count): (String, i64) = (
+        idx_conn
+            .query_row(
+                "SELECT source_path FROM sessions WHERE session_id = 'agy:conv-9'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        idx_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_watermarks WHERE session_id = 'agy:conv-9'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+    );
+    assert_eq!(sess_src, full_path.to_string_lossy());
+    assert_eq!(wm_count, 1, "superseded transcript.jsonl watermark should be removed");
+    assert_fts_integrity(&db);
+}
+
+#[test]
+fn test_legacy_agy_id_collided_empty_or_malformed_isolated_keeps_shared_turns_safe() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(
+        home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/kevin",
+        "sigint_empty_split_needle",
+    );
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:conv-1", "agy:conv-1");
+
+    write_agy_profile(
+        home,
+        ".gemini/antigravity-cli",
+        "conv-1",
+        "/Users/test/main",
+        "default_safe_redirect_needle",
+    );
+    let default_path = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    seed_shared_agy_watermark(&db, &default_path, "agy:conv-1");
+
+    // Truncate isolated file to 0 bytes so its split yields 0 turns
+    let sigint_path = home.join(".agy-sigint/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl");
+    fs::write(&sigint_path, "").unwrap();
+
+    let out = Command::new(bin())
+        .env("HOME", home)
+        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["files_errored"], 1);
+    assert_eq!(j["files_synced"], 1);
+
+    // Isolated watermark stayed on agy:conv-1, so default redirected to agy:.default:conv-1
+    // and did not wipe the indexed isolated turns.
+    assert_eq!(sessions_matching(&db, "sigint_empty_split_needle"), vec!["agy:conv-1"]);
+    assert_eq!(sessions_matching(&db, "default_safe_redirect_needle"), vec!["agy:.default:conv-1"]);
+    assert_fts_integrity(&db);
+
+    // Once the isolated transcript is restored, needs_full_replace lets it cleanly refresh agy:conv-1
+    fs::write(
+        &sigint_path,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-03T12:00:00Z\",\"content\":\"<USER_REQUEST>\\nsigint_recovered_needle\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    sync_agy(home, &db);
+    assert_eq!(sessions_matching(&db, "sigint_recovered_needle"), vec!["agy:conv-1"]);
+    assert_eq!(sessions_matching(&db, "default_safe_redirect_needle"), vec!["agy:.default:conv-1"]);
+    assert_fts_integrity(&db);
+}
+
+#[test]
+fn test_legacy_agy_id_collided_two_isolated_profiles_cleans_up_shared_session() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(
+        home,
+        ".agy-sigint/.gemini/antigravity-cli",
+        "conv-2",
+        "/Users/test/kevin",
+        "sigint_iso_only_needle",
+    );
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:conv-2", "agy:conv-2");
+
+    write_agy_profile(
+        home,
+        ".agy-work/.gemini/antigravity-cli",
+        "conv-2",
+        "/Users/test/work",
+        "work_iso_only_needle",
+    );
+    let work_path = home.join(".agy-work/.gemini/antigravity-cli/brain/conv-2/.system_generated/logs/transcript_full.jsonl");
+    seed_shared_agy_watermark(&db, &work_path, "agy:conv-2");
+
+    sync_agy(home, &db);
+
+    assert_eq!(
+        agy_rows(&db),
+        vec![
+            row(
+                "agy:sigint:conv-2",
+                ".agy-sigint",
+                "/Users/test/kevin",
+                "cd '/Users/test/kevin' && agy-sigint --conversation 'conv-2'",
+            ),
+            row(
+                "agy:work:conv-2",
+                ".agy-work",
+                "/Users/test/work",
+                "cd '/Users/test/work' && agy-work --conversation 'conv-2'",
+            ),
+        ]
+    );
+    assert_eq!(sessions_matching(&db, "sigint_iso_only_needle"), vec!["agy:sigint:conv-2"]);
+    assert_eq!(sessions_matching(&db, "work_iso_only_needle"), vec!["agy:work:conv-2"]);
+    assert_eq!(turn_count_for(&db, "agy:conv-2"), 0, "orphaned legacy session turns must be deleted");
+    assert_fts_integrity(&db);
+}
+
+#[test]
+fn test_default_child_routes_and_repairs_to_fallback_parent_and_upgrades_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let default_base = ".gemini/antigravity-cli";
+    let sigint_base = ".agy-sigint/.gemini/antigravity-cli";
+    let work_base = ".agy-work/.gemini/antigravity-cli";
+    let db = home.join("idx.sqlite");
+
+    // 1. Two isolated profiles collided on `agy:parent-multi`; add new default parent + child in same sync.
+    write_agy_conv(home, sigint_base, "parent-multi", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_pm_needle");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:parent-multi", "agy:parent-multi");
+
+    write_agy_conv(home, work_base, "parent-multi", "transcript_full.jsonl", "/Users/test/work", "", "work_pm_needle");
+    let work_pm = home.join(work_base).join("brain/parent-multi/.system_generated/logs/transcript_full.jsonl");
+    seed_shared_agy_watermark(&db, &work_pm, "agy:parent-multi");
+
+    write_agy_conv(home, default_base, "parent-multi", "transcript_full.jsonl", "/Users/test/main", "", "default_pm_needle");
+    write_agy_conv(
+        home,
+        default_base,
+        "child-multi",
+        "transcript_full.jsonl",
+        "/Users/test/main",
+        "parent-multi",
+        "default_cm_needle",
+    );
+    sync_agy(home, &db);
+
+    assert_eq!(
+        agy_subagent_row(&db, "agy:child-multi"),
+        (1, Some("agy:.default:parent-multi".to_string())),
+        "new default child must resolve to agy:.default:parent-multi even when isolated profiles collided on agy:parent-multi"
+    );
+    assert_eq!(sessions_matching(&db, "default_pm_needle"), vec!["agy:.default:parent-multi"]);
+    assert_eq!(sessions_matching(&db, "sigint_pm_needle"), vec!["agy:sigint:parent-multi"]);
+    assert_eq!(sessions_matching(&db, "work_pm_needle"), vec!["agy:work:parent-multi"]);
+    assert_eq!(turn_count_for(&db, "agy:parent-multi"), 0);
+
+    // 2. Existing unchanged default child indexed under old `agy:parent-late` is repaired when new default parent gets fallback ID.
+    write_agy_conv(home, sigint_base, "parent-late", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_pl_needle");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:parent-late", "agy:parent-late");
+
+    write_agy_conv(
+        home,
+        default_base,
+        "child-late-def",
+        "transcript_full.jsonl",
+        "/Users/test/main",
+        "parent-late",
+        "default_cl_needle",
+    );
+    sync_agy(home, &db);
+    // Simulate pre-fix persisted child pointing at isolated profile's `agy:parent-late`
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE sessions SET parent_session_id = 'agy:parent-late' WHERE session_id = 'agy:child-late-def'",
+            [],
+        )
+        .unwrap();
+    }
+    write_agy_conv(home, default_base, "parent-late", "transcript_full.jsonl", "/Users/test/main", "", "default_pl_needle");
+    sync_agy(home, &db);
+
+    assert_eq!(sessions_matching(&db, "default_pl_needle"), vec!["agy:.default:parent-late"]);
+    assert_eq!(
+        agy_subagent_row(&db, "agy:child-late-def"),
+        (1, Some("agy:.default:parent-late".to_string())),
+        "unchanged default child must be repaired to agy:.default:parent-late when new default parent takes fallback ID"
+    );
+
+    // 3. Default compact transcript retaining `agy:.default:conv-upg` upgrades to `transcript_full.jsonl`
+    // without duplicating under `agy:conv-upg` after `agy:conv-upg` becomes free.
+    write_agy_conv(home, sigint_base, "conv-upg", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_upg_needle");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:conv-upg", "agy:conv-upg");
+
+    write_agy_conv(
+        home,
+        default_base,
+        "conv-upg",
+        "transcript.jsonl",
+        "/Users/test/main",
+        "",
+        "default_upg_compact_needle",
+    );
+    sync_agy(home, &db);
+    assert_eq!(sessions_matching(&db, "default_upg_compact_needle"), vec!["agy:.default:conv-upg"]);
+
+    // Free `agy:conv-upg` by removing isolated profile's file and DB rows
+    fs::remove_dir_all(home.join(sigint_base).join("brain/conv-upg")).unwrap();
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM sync_watermarks WHERE session_id = 'agy:conv-upg'", []).unwrap();
+        conn.execute("DELETE FROM sessions WHERE session_id = 'agy:conv-upg'", []).unwrap();
+        conn.execute("DELETE FROM turns WHERE session_id = 'agy:conv-upg'", []).unwrap();
+    }
+
+    // Now full transcript appears in default profile's same conversation directory
+    let upg_full = home
+        .join(default_base)
+        .join("brain/conv-upg/.system_generated/logs/transcript_full.jsonl");
+    fs::write(
+        &upg_full,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-03T13:00:00Z\",\"content\":\"<USER_REQUEST>\\ndefault_upg_full_needle\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    sync_agy(home, &db);
+
+    assert_eq!(sessions_matching(&db, "default_upg_full_needle"), vec!["agy:.default:conv-upg"]);
+    assert!(sessions_matching(&db, "default_upg_compact_needle").is_empty());
+    let conn = Connection::open(&db).unwrap();
+    let dup_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sessions WHERE session_id = 'agy:conv-upg'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dup_count, 0, "transcript upgrade must not create duplicate agy:conv-upg session");
+    let upg_wms: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sync_watermarks WHERE session_id IN ('agy:conv-upg', 'agy:.default:conv-upg')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(upg_wms, 1, "superseded compact watermark must be deleted");
+    assert_fts_integrity(&db);
+}
