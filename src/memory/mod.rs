@@ -1,4 +1,5 @@
 pub mod db;
+pub mod hook;
 pub mod parsers;
 pub mod sync;
 
@@ -77,6 +78,8 @@ pub fn default_db_path() -> PathBuf {
 
 #[derive(Subcommand, Debug)]
 pub enum MemoryCommand {
+    /// Inject related past-session context into an agent prompt hook
+    Hook(HookArgs),
     /// Incrementally sync Claude Code, OMP, Codex, and agy sessions into the SQLite FTS5 index
     Sync(SyncArgs),
     /// List indexed sessions (mirrors Hatchery sessions_list)
@@ -91,6 +94,24 @@ pub enum MemoryCommand {
     Stats(StatsArgs),
     /// Prune already-indexed skill/hook/heartbeat boilerplate and noise sessions in-place
     Prune(PruneArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HookHarness {
+    Claude,
+    Codex,
+    Agy,
+}
+
+#[derive(Args, Debug)]
+pub struct HookArgs {
+    /// Hook target: the harness whose payload arrives on stdin
+    #[arg(value_enum)]
+    pub harness: HookHarness,
+
+    /// SQLite database path
+    #[arg(long)]
+    pub db: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -350,6 +371,10 @@ pub struct PruneArgs {
 
 pub fn dispatch(cmd: MemoryCommand) -> Result<(), String> {
     match cmd {
+        MemoryCommand::Hook(args) => {
+            hook::run(args);
+            Ok(())
+        }
         MemoryCommand::Sync(args) => sync::run_sync(args),
         MemoryCommand::List(args) => db::run_list(args),
         MemoryCommand::Fts(args) => db::run_fts(args),
