@@ -1,16 +1,12 @@
 # Installation
 
-## Homebrew (macOS/Linux)
-
-```bash
-brew install sinzin91/tap/search-sessions
-```
-
 ## Cargo (Rust)
 
 ```bash
-cargo install search-sessions
+cargo install --git https://github.com/STRML/search-sessions --locked
 ```
+
+This builds the fork and installs the `search-sessions` binary into Cargo's bin directory.
 
 ## From Source
 
@@ -22,7 +18,7 @@ cargo install search-sessions
 ### Build
 
 ```bash
-git clone https://github.com/sinzin91/search-sessions
+git clone https://github.com/STRML/search-sessions
 cd search-sessions
 cargo build --release
 ```
