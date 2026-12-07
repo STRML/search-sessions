@@ -3257,7 +3257,36 @@ fn test_agy_parent_resolution_honors_explicitly_indexed_compact_when_full_uninde
         "child synced via --file-list must resolve to the explicitly indexed compact legacy parent"
     );
 
-    // Conversely, when a full sync discovers and indexes `full_path` alongside a new child, the new child resolves to `full_path`'s namespaced ID.
+    // If full_path is malformed when discovered alongside a new child, full_path is refused and
+    // both children stay linked to the live compact legacy parent.
+    fs::write(&full_path, "{{{malformed_full_line\n").unwrap();
+    write_agy_conv(
+        home,
+        sigint,
+        "child-fl-malformed",
+        "transcript_full.jsonl",
+        "/Users/test/kevin",
+        "parent-fl",
+        "child_fl_malformed_needle",
+    );
+    sync_agy(home, &db);
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-fl"),
+        (1, Some("agy:parent-fl".to_string()))
+    );
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-fl-malformed"),
+        (1, Some("agy:parent-fl".to_string()))
+    );
+    assert_eq!(sessions_matching(&db, "parent_fl_compact"), vec!["agy:parent-fl"]);
+
+    // Once full_path is valid and indexed in a full sync, BOTH previously indexed children and a
+    // newly created child migrate to `agy:sigint:parent-fl` and the orphaned legacy session is removed.
+    fs::write(
+        &full_path,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\nparent_fl_full_upgraded\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
     write_agy_conv(
         home,
         sigint,
@@ -3269,10 +3298,92 @@ fn test_agy_parent_resolution_honors_explicitly_indexed_compact_when_full_uninde
     );
     sync_agy(home, &db);
     assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-fl"),
+        (1, Some("agy:sigint:parent-fl".to_string())),
+        "existing child must migrate off legacy parent once full_path is indexed"
+    );
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-fl-malformed"),
+        (1, Some("agy:sigint:parent-fl".to_string())),
+        "previously synced child must also migrate once full_path is indexed"
+    );
+    assert_eq!(
         agy_subagent_row(&db, "agy:sigint:child-fl-after"),
         (1, Some("agy:sigint:parent-fl".to_string())),
-        "when full_path is discovered and indexed in the same sync, child must resolve to its namespaced ID"
+        "new child synced alongside full_path must resolve to its namespaced ID"
     );
+    assert_eq!(sessions_matching(&db, "parent_fl_full_upgraded"), vec!["agy:sigint:parent-fl"]);
+    assert_eq!(turn_count_for(&db, "agy:parent-fl"), 0, "orphaned legacy compact session must be removed");
+    assert_fts_integrity(&db);
+}
+
+#[test]
+fn test_agy_metadata_only_incremental_update_sets_and_clears_parent_and_subagent() {
+    use std::io::Write;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let base = home.join(".gemini/antigravity-cli");
+    let child_logs = base.join("brain/agy-meta-child/.system_generated/logs");
+    fs::create_dir_all(&child_logs).unwrap();
+    let child_file = child_logs.join("transcript_full.jsonl");
+    fs::write(
+        &child_file,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\nagy_meta_child_turn\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+
+    // 1. Index agy conversation before conversation_summaries.db exists.
+    let db = home.join("idx.sqlite");
+    sync_agy(home, &db);
+    assert_eq!(agy_subagent_row(&db, "agy:agy-meta-child"), (0, None));
+
+    // 2. Add summary with parent_conversation_id and append a valid non-turn transcript record.
+    let sconn = Connection::open(base.join("conversation_summaries.db")).unwrap();
+    sconn
+        .execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, agent_name TEXT, parent_conversation_id TEXT, last_modified_time TEXT)",
+            [],
+        )
+        .unwrap();
+    sconn
+        .execute(
+            "INSERT INTO conversation_summaries VALUES ('agy-meta-child', 'T', '[\"file:///Users/test/main\"]', '', 'agy-meta-parent', '2026-12-01 10:01:00+00:00')",
+            [],
+        )
+        .unwrap();
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&child_file).unwrap();
+        writeln!(
+            f,
+            "{{\"step_index\":1,\"type\":\"STATUS_UPDATE\",\"created_at\":\"2026-12-01T10:01:00Z\",\"content\":\"\"}}"
+        )
+        .unwrap();
+    }
+    sync_agy(home, &db);
+    assert_eq!(
+        agy_subagent_row(&db, "agy:agy-meta-child"),
+        (1, Some("agy:agy-meta-parent".to_string())),
+        "metadata-only agy update must persist both is_subagent and parent_session_id"
+    );
+
+    // 3. Clearing parent_conversation_id + appending another non-turn record clears both fields.
+    sconn
+        .execute(
+            "UPDATE conversation_summaries SET parent_conversation_id = '' WHERE conversation_id = 'agy-meta-child'",
+            [],
+        )
+        .unwrap();
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&child_file).unwrap();
+        writeln!(
+            f,
+            "{{\"step_index\":2,\"type\":\"STATUS_UPDATE\",\"created_at\":\"2026-12-01T10:02:00Z\",\"content\":\"\"}}"
+        )
+        .unwrap();
+    }
+    sync_agy(home, &db);
+    assert_eq!(agy_subagent_row(&db, "agy:agy-meta-child"), (0, None));
+    assert_fts_integrity(&db);
 }
 
 #[test]
