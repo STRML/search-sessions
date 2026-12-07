@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,10 +13,10 @@ use super::{FtsMode, HookArgs, HookHarness};
 
 const HOOK_BUDGET: Duration = Duration::from_millis(1_500);
 const SESSION_START_BUDGET: Duration = Duration::from_millis(1_000);
-static SESSION_START_BUDGET_MS: AtomicU64 = AtomicU64::new(1_000);
-const GATE_RUNNING: u8 = 0;
-const GATE_WRITING: u8 = 1;
-const GATE_EXPIRED: u8 = 2;
+const WRITE_GRACE: Duration = Duration::from_millis(50);
+const STATE_RUNNING: u8 = 0;
+const STATE_WRITING: u8 = 1;
+const STATE_DONE: u8 = 2;
 const OUTPUT_LIMIT: usize = 1_200;
 const POINTER_LIMIT: usize = 5;
 const RECALL_LIMIT: usize = 3;
@@ -134,39 +134,29 @@ struct Pointer {
     repo_match: bool,
 }
 
-#[derive(Clone, Default)]
-struct WatchdogGate {
-    state: Arc<AtomicU8>,
-}
-
-impl WatchdogGate {
-    fn new() -> Self {
-        Self {
-            state: Arc::new(AtomicU8::new(GATE_RUNNING)),
-        }
-    }
-
-    fn try_begin_write(&self) -> bool {
-        self.state
+fn write_within_budget(
+    bytes: &[u8],
+    started: Instant,
+    budget: Duration,
+    state: &AtomicU8,
+    writer: &mut impl Write,
+) -> bool {
+    if started.elapsed() >= budget
+        || state
             .compare_exchange(
-                GATE_RUNNING,
-                GATE_WRITING,
+                STATE_RUNNING,
+                STATE_WRITING,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
+            .is_err()
+    {
+        return false;
     }
-
-    fn try_expire(&self) -> bool {
-        self.state
-            .compare_exchange(
-                GATE_RUNNING,
-                GATE_EXPIRED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
+    let _ = writer.write_all(bytes);
+    let _ = writer.flush();
+    state.store(STATE_DONE, Ordering::Release);
+    true
 }
 
 pub fn run(args: HookArgs) {
@@ -175,19 +165,29 @@ pub fn run(args: HookArgs) {
         .budget_ms
         .map(|ms| Duration::from_millis(ms.max(1)))
         .unwrap_or(HOOK_BUDGET);
-    let session_start_budget = SESSION_START_BUDGET.min(budget);
-    SESSION_START_BUDGET_MS.store(
-        session_start_budget.as_millis().max(1) as u64,
-        Ordering::Relaxed,
-    );
-    let gate = WatchdogGate::new();
-    let watchdog_gate = gate.clone();
+    let write_state = Arc::new(AtomicU8::new(STATE_RUNNING));
+    let watchdog_state = Arc::clone(&write_state);
     if std::thread::Builder::new()
         .name("search-sessions-hook-watchdog".to_string())
         .spawn(move || {
             std::thread::sleep(budget);
-            if watchdog_gate.try_expire() {
+            if watchdog_state
+                .compare_exchange(
+                    STATE_RUNNING,
+                    STATE_DONE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
                 std::process::exit(0);
+            }
+            let deadline = Instant::now() + WRITE_GRACE;
+            while watchdog_state.load(Ordering::Acquire) == STATE_WRITING {
+                if Instant::now() >= deadline {
+                    std::process::exit(0);
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
         })
         .is_err()
@@ -232,37 +232,14 @@ pub fn run(args: HookArgs) {
         return;
     };
     conn.progress_handler(1_000, Some(move || started.elapsed() >= budget));
-    let Ok(Some(text)) = build_output(&conn, &payload, &session_id, action) else {
+    let Ok(Some(text)) = build_output(&conn, &payload, &session_id, action, started, budget) else {
         return;
     };
     let Ok(serialized) = serde_json::to_vec(&make_output(args.harness, &event, &text)) else {
         return;
     };
-    if started.elapsed() < budget && gate.try_begin_write() {
-        let mut stdout = io::stdout().lock();
-        let _ = stdout.write_all(&serialized);
-        let _ = stdout.flush();
-    }
-}
-
-#[cfg(test)]
-mod watchdog_tests {
-    use super::*;
-
-    #[test]
-    fn watchdog_budget_and_gate_transitions() {
-        assert_eq!(HOOK_BUDGET, Duration::from_millis(1_500));
-
-        let gate_writing = WatchdogGate::new();
-        assert!(gate_writing.try_begin_write());
-        assert!(!gate_writing.try_expire());
-        assert!(!gate_writing.try_begin_write());
-
-        let gate_expired = WatchdogGate::new();
-        assert!(gate_expired.try_expire());
-        assert!(!gate_expired.try_begin_write());
-        assert!(!gate_expired.try_expire());
-    }
+    let mut stdout = io::stdout().lock();
+    let _ = write_within_budget(&serialized, started, budget, &write_state, &mut stdout);
 }
 
 enum HookAction {
@@ -303,12 +280,18 @@ fn open_hook_db(path: &Path, recall_prompt: Option<&str>) -> Result<Connection, 
     conn.execute_batch("PRAGMA cache_size = -65536;")
         .map_err(|error| error.to_string())?;
     if let Some(prompt) = recall_prompt {
-        conn.execute_batch(
-            "CREATE VIRTUAL TABLE temp.turns_vocab USING fts5vocab(main, turns_fts, 'row');
+        let mode = read_fts_mode(&conn)?;
+        let vocab_ddl = if mode == FtsMode::Weighted {
+            "CREATE VIRTUAL TABLE temp.turns_vocab USING fts5vocab(main, turns_fts, 'col');"
+        } else {
+            "CREATE VIRTUAL TABLE temp.turns_vocab USING fts5vocab(main, turns_fts, 'row');"
+        };
+        conn.execute_batch(&format!(
+            "{vocab_ddl}
              CREATE TABLE temp.hook_terms (id INTEGER PRIMARY KEY, raw TEXT NOT NULL, dist_from_end INTEGER NOT NULL);
              CREATE VIRTUAL TABLE temp.hook_tokenizer USING fts5(term, tokenize='porter unicode61');
-             CREATE VIRTUAL TABLE temp.hook_tokenizer_vocab USING fts5vocab(temp, hook_tokenizer, 'instance');",
-        )
+             CREATE VIRTUAL TABLE temp.hook_tokenizer_vocab USING fts5vocab(temp, hook_tokenizer, 'instance');"
+        ))
         .map_err(|error| error.to_string())?;
         let terms = query_terms(prompt);
         let term_count = terms.len();
@@ -338,13 +321,23 @@ fn build_output(
     payload: &Value,
     session_id: &str,
     action: HookAction,
+    started: Instant,
+    budget: Duration,
 ) -> Result<Option<String>, String> {
     let cwd = string_field(payload, &["cwd"]).unwrap_or_default();
     let current_key = repo_key(Path::new(&cwd));
 
     match action {
         HookAction::SessionStart => {
-            let pointers = recent_sessions(conn, current_key.as_ref(), session_id)?;
+            let soft_deadline =
+                SESSION_START_BUDGET.min(budget.saturating_sub(WRITE_GRACE).max(budget * 2 / 3));
+            let pointers = recent_sessions(
+                conn,
+                current_key.as_ref(),
+                session_id,
+                started,
+                soft_deadline,
+            )?;
             Ok(nonempty(format_pointers(&pointers)))
         }
         HookAction::Recall(_) => recall_output(conn, current_key.as_ref(), session_id),
@@ -375,16 +368,25 @@ fn string_field(value: &Value, keys: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn rows_to_pointers(rows: Vec<HookHit>, current_key: Option<&PathBuf>) -> Vec<Pointer> {
+struct SelectedTerm {
+    raw: String,
+    doc: i64,
+}
+
+fn rows_to_pointers(
+    rows: Vec<HookHit>,
+    current_key: Option<&PathBuf>,
+    repo_cache: &mut HashMap<String, bool>,
+) -> Vec<Pointer> {
     let mut pointers: Vec<_> = rows
         .into_iter()
         .map(|row| Pointer {
+            repo_match: same_repo_cached(&row.project_path, current_key, repo_cache),
             session_id: row.session_id,
             harness: row.harness,
             title: row.title,
             updated_at: row.updated_at,
             score: row.score,
-            repo_match: same_repo_path(&row.project_path, current_key),
         })
         .collect();
     sort_pointers(&mut pointers);
@@ -402,60 +404,64 @@ fn recall_output(
     if terms.is_empty() {
         return Ok(None);
     }
-    let anchor_end = terms.len().min(ANCHOR_TERMS);
-    let anchor_query = terms[..anchor_end]
-        .iter()
-        .map(|term| quote_fts_term(term))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let anchor_pointers = rows_to_pointers(
-        search_hook_rows(conn, &anchor_query, current_id)?,
-        current_key,
-    );
-    let same_repo_anchors = anchor_pointers
-        .iter()
-        .filter(|pointer| pointer.repo_match)
-        .count();
-    let need_fallback = anchor_end < terms.len()
-        && (anchor_pointers.len() < RECALL_LIMIT
-            || (current_key.is_some() && same_repo_anchors < RECALL_LIMIT));
-
-    let mut pointers = if need_fallback {
-        let fallback_query = terms[anchor_end..]
+    let or_query = |slice: &[SelectedTerm]| {
+        slice
             .iter()
-            .map(|term| quote_fts_term(term))
+            .map(|term| quote_fts_term(&term.raw))
             .collect::<Vec<_>>()
-            .join(" OR ");
-        let seen: HashSet<_> = anchor_pointers
-            .iter()
-            .map(|pointer| pointer.session_id.clone())
-            .collect();
-        let fallback_pointers: Vec<_> = rows_to_pointers(
-            search_hook_rows(conn, &fallback_query, current_id)?,
-            current_key,
-        )
-        .into_iter()
-        .filter(|pointer| !seen.contains(&pointer.session_id))
-        .collect();
-
-        let (anchor_repo, anchor_other): (Vec<_>, Vec<_>) = anchor_pointers
-            .into_iter()
-            .partition(|pointer| pointer.repo_match);
-        let (fallback_repo, fallback_other): (Vec<_>, Vec<_>) = fallback_pointers
-            .into_iter()
-            .partition(|pointer| pointer.repo_match);
-
-        anchor_repo
-            .into_iter()
-            .chain(fallback_repo)
-            .chain(anchor_other)
-            .chain(fallback_other)
-            .collect()
-    } else {
-        anchor_pointers
+            .join(" OR ")
     };
 
-    pointers.truncate(RECALL_LIMIT);
+    let anchor_end = terms.len().min(ANCHOR_TERMS);
+    let mut tiers: Vec<&[SelectedTerm]> = Vec::new();
+    if terms.len() >= 2 && terms[0].doc < terms[1].doc {
+        tiers.push(&terms[..1]);
+        if anchor_end > 1 {
+            tiers.push(&terms[1..anchor_end]);
+        }
+    } else {
+        tiers.push(&terms[..anchor_end]);
+    }
+    if anchor_end < terms.len() {
+        tiers.push(&terms[anchor_end..]);
+    }
+
+    let mut repo_hits = Vec::new();
+    let mut other_hits = Vec::new();
+    let mut seen = HashSet::new();
+    let mut repo_cache = HashMap::new();
+    for tier in tiers {
+        let query = or_query(tier);
+        let pointers = rows_to_pointers(
+            search_hook_rows(conn, &query, current_id)?,
+            current_key,
+            &mut repo_cache,
+        );
+        for pointer in pointers {
+            if !seen.insert(pointer.session_id.clone()) {
+                continue;
+            }
+            if pointer.repo_match {
+                repo_hits.push(pointer);
+            } else {
+                other_hits.push(pointer);
+            }
+        }
+        let satisfied = if current_key.is_some() {
+            repo_hits.len() >= RECALL_LIMIT
+        } else {
+            other_hits.len() >= RECALL_LIMIT
+        };
+        if satisfied {
+            break;
+        }
+    }
+
+    let pointers: Vec<_> = repo_hits
+        .into_iter()
+        .chain(other_hits)
+        .take(RECALL_LIMIT)
+        .collect();
     Ok(nonempty(format_pointers(&pointers)))
 }
 
@@ -538,7 +544,7 @@ fn query_terms(prompt: &str) -> Vec<String> {
     reversed
 }
 
-fn recall_terms(conn: &Connection) -> Result<Vec<String>, String> {
+fn recall_terms(conn: &Connection) -> Result<Vec<SelectedTerm>, String> {
     const MAX_RECALL_TERMS: usize = 8;
 
     struct RecallCandidate {
@@ -548,24 +554,29 @@ fn recall_terms(conn: &Connection) -> Result<Vec<String>, String> {
         effective_doc: f64,
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT MIN(source.raw), normalized.term, MAX(frequency.doc) AS doc,
-                    MIN(source.dist_from_end) AS dist_from_end
-             FROM temp.hook_terms AS source
-             JOIN temp.hook_tokenizer_vocab AS normalized ON normalized.doc = source.id
-             JOIN temp.turns_vocab AS frequency ON frequency.term = normalized.term
-             WHERE frequency.doc BETWEEN 1 AND ?1
-             GROUP BY normalized.term",
-        )
-        .map_err(|error| error.to_string())?;
+    let mode = read_fts_mode(conn)?;
+    let col_filter = if mode == FtsMode::Weighted {
+        "frequency.col = 'prose' AND "
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT MIN(source.raw), normalized.term, MAX(frequency.doc) AS doc,
+                MIN(source.dist_from_end) AS dist_from_end
+         FROM temp.hook_terms AS source
+         JOIN temp.hook_tokenizer_vocab AS normalized ON normalized.doc = source.id
+         JOIN temp.turns_vocab AS frequency ON frequency.term = normalized.term
+         WHERE {col_filter}frequency.doc BETWEEN 1 AND ?1
+         GROUP BY normalized.term"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|error| error.to_string())?;
     let rows = stmt
         .query_map(params![MAX_TERM_DOCS], |row| {
             let raw: String = row.get(0)?;
             let normalized: String = row.get(1)?;
             let doc: i64 = row.get(2)?;
             let dist_from_end: i64 = row.get(3)?;
-            let effective_doc = (doc as f64) * (1.0 + 0.5 * (dist_from_end as f64));
+            let effective_doc = (doc as f64) * (1.0 + 0.08 * (dist_from_end as f64));
             Ok(RecallCandidate {
                 raw,
                 normalized,
@@ -595,7 +606,10 @@ fn recall_terms(conn: &Connection) -> Result<Vec<String>, String> {
             continue;
         }
         postings += candidate.doc;
-        terms.push(candidate.raw);
+        terms.push(SelectedTerm {
+            raw: candidate.raw,
+            doc: candidate.doc,
+        });
     }
     Ok(terms)
 }
@@ -620,12 +634,12 @@ fn recent_sessions(
     conn: &Connection,
     current_key: Option<&PathBuf>,
     current_id: &str,
+    started: Instant,
+    soft_deadline: Duration,
 ) -> Result<Vec<Pointer>, String> {
     let Some(current_key) = current_key else {
         return Ok(Vec::new());
     };
-    let started = Instant::now();
-    let budget = Duration::from_millis(SESSION_START_BUDGET_MS.load(Ordering::Relaxed));
     let sql = "SELECT session_id, harness, project_path, title, preview, updated_at
          FROM sessions
          WHERE turn_count >= 10 AND is_subagent = 0
@@ -635,10 +649,20 @@ fn recent_sessions(
     let mut titled = Vec::with_capacity(POINTER_LIMIT);
     let mut untitled = Vec::with_capacity(POINTER_LIMIT);
     let mut repo_matches: HashMap<String, bool> = HashMap::new();
-    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-        if started.elapsed() >= budget {
+    loop {
+        if started.elapsed() >= soft_deadline {
             break;
         }
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::OperationInterrupted =>
+            {
+                break;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let session_id = row.get::<_, String>(0).map_err(|error| error.to_string())?;
         let harness = row.get::<_, String>(1).map_err(|error| error.to_string())?;
         let project_path = row.get::<_, String>(2).map_err(|error| error.to_string())?;
@@ -655,14 +679,7 @@ fn recent_sessions(
         if !is_titled && untitled.len() >= POINTER_LIMIT {
             continue;
         }
-        let is_match = if let Some(&cached) = repo_matches.get(&project_path) {
-            cached
-        } else {
-            let matched = same_repo_path(&project_path, Some(current_key));
-            repo_matches.insert(project_path.clone(), matched);
-            matched
-        };
-        if !is_match {
+        if !same_repo_cached(&project_path, Some(current_key), &mut repo_matches) {
             continue;
         }
         let pointer = Pointer {
@@ -711,6 +728,19 @@ fn sort_pointers(pointers: &mut [Pointer]) {
             .then_with(|| right.updated_at.cmp(&left.updated_at))
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
+}
+
+fn same_repo_cached(
+    project_path: &str,
+    current_key: Option<&PathBuf>,
+    cache: &mut HashMap<String, bool>,
+) -> bool {
+    if let Some(&matched) = cache.get(project_path) {
+        return matched;
+    }
+    let matched = same_repo_path(project_path, current_key);
+    cache.insert(project_path.to_string(), matched);
+    matched
 }
 
 fn same_repo_path(project_path: &str, current_key: Option<&PathBuf>) -> bool {
@@ -910,17 +940,22 @@ fn redact(input: &str, long_runs: bool) -> String {
         let mut offset = 0;
         while let Some(found) = lower[offset..].find(prefix) {
             let start = offset + found;
-            let boundary = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+            let boundary = has_prefix_boundary(lower.as_bytes(), start);
             let end = token_end(&output, start);
-            let len = end - start;
-            let prefix_matches = if !boundary || end <= start + prefix.len() {
+            let trimmed = output[start..end].trim_end_matches(TRIM_PUNCT);
+            let suffix = trimmed.get(prefix.len()..).unwrap_or_default();
+            let prefix_matches = if !boundary || suffix.is_empty() {
                 false
             } else if prefix == "eyj" {
-                output[start..end].contains('.') || len >= 12
+                trimmed.contains('.') || trimmed.len() >= 12
             } else if matches!(prefix, "akia" | "aiza") {
-                len >= 12
+                trimmed.len() >= 12
+            } else if matches!(prefix, "hf_" | "npm_") {
+                &output[start..start + prefix.len()] == prefix
+                    && suffix.len() >= 10
+                    && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
             } else {
-                true
+                suffix.len() >= 8
             };
             if prefix_matches {
                 ranges.push((start, end));
@@ -969,20 +1004,37 @@ fn redact(input: &str, long_runs: bool) -> String {
             let boundary = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
             let after = start + scheme.len();
             if boundary && lower[after..].starts_with(char::is_whitespace) {
-                let value_start = lower[after..]
+                let raw_start = lower[after..]
                     .char_indices()
                     .find(|(_, ch)| !ch.is_whitespace())
                     .map(|(index, _)| after + index);
-                if let Some(value_start) = value_start {
-                    let value_end = token_end(&output, value_start);
-                    let value = &output[value_start..value_end];
+                if let Some(raw_start) = raw_start {
+                    let first = output[raw_start..].chars().next();
+                    let (quoted, inner_start, value_end) = if matches!(first, Some('\'' | '"')) {
+                        let quote = first.unwrap();
+                        let inner = raw_start + quote.len_utf8();
+                        let end = closing_quote(&output[inner..], quote)
+                            .map(|length| inner + length + quote.len_utf8())
+                            .unwrap_or(output.len());
+                        (true, inner, end)
+                    } else {
+                        (false, raw_start, token_end(&output, raw_start))
+                    };
+                    let inner = if quoted {
+                        let quote = first.unwrap();
+                        output[inner_start..value_end]
+                            .strip_suffix(quote)
+                            .unwrap_or(&output[inner_start..value_end])
+                    } else {
+                        &output[inner_start..value_end]
+                    };
                     let matches_scheme = match scheme {
-                        "bearer" => true,
-                        "basic" => looks_credential_like(value) || is_basic_auth_base64(value),
-                        _ => looks_credential_like(value),
+                        "bearer" => !inner.is_empty(),
+                        "basic" => looks_credential_like(inner) || is_basic_auth_base64(inner),
+                        _ => (quoted && !inner.is_empty()) || looks_credential_like(inner),
                     };
                     if matches_scheme {
-                        ranges.push((value_start, value_end));
+                        ranges.push((raw_start, value_end));
                     }
                 }
             }
@@ -1089,19 +1141,37 @@ fn token_end(input: &str, start: usize) -> usize {
         .unwrap_or(input.len())
 }
 
+const TRIM_PUNCT: [char; 9] = ['.', ',', ';', ':', ')', ']', '"', '\'', '`'];
+
+fn has_prefix_boundary(bytes: &[u8], start: usize) -> bool {
+    start == 0
+        || !bytes[start - 1].is_ascii_alphanumeric()
+        || (start >= 3
+            && bytes[start - 3] == b'%'
+            && bytes[start - 2].is_ascii_hexdigit()
+            && bytes[start - 1].is_ascii_hexdigit())
+}
+
 fn looks_credential_like(value: &str) -> bool {
-    let trimmed = value.trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'', '`']);
+    let trimmed = value
+        .trim_start_matches(['"', '\'', '`'])
+        .trim_end_matches(TRIM_PUNCT);
     let len = trimmed.len();
     let has_digit = trimmed.bytes().any(|byte| byte.is_ascii_digit());
-    let has_token_punct = trimmed
-        .bytes()
-        .any(|byte| matches!(byte, b'.' | b'_' | b'-' | b'+' | b'/' | b'='));
-    let has_upper = trimmed.bytes().any(|byte| byte.is_ascii_uppercase());
-    let has_lower = trimmed.bytes().any(|byte| byte.is_ascii_lowercase());
-    len >= 16 || has_digit || has_token_punct || (len >= 8 && has_upper && has_lower)
+    let has_alpha = trimmed.bytes().any(|byte| byte.is_ascii_alphabetic());
+    let is_hex = len >= 12 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let is_long_token = len >= 14 && trimmed.bytes().all(is_base64_byte);
+    let has_b64_punct = trimmed.bytes().any(|byte| matches!(byte, b'+' | b'='));
+    let has_jwt_dots = trimmed.matches('.').count() >= 2
+        && trimmed.split('.').all(|part| !part.is_empty())
+        && trimmed
+            .bytes()
+            .all(|byte| byte == b'.' || is_base64_byte(byte));
+    is_long_token || is_hex || (has_digit && has_alpha) || has_b64_punct || has_jwt_dots
 }
 
 fn is_basic_auth_base64(value: &str) -> bool {
+    let value = value.trim_start_matches(['"', '\'', '`']);
     let end = value
         .bytes()
         .position(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')))
@@ -1370,8 +1440,14 @@ mod tests {
             "disk-usage report",
             "Add risk-score",
             "Basic auth setup",
+            "Basic I/O handling",
+            "Basic TypeScript setup",
             "token budget for hook",
             "Configure token budget.",
+            "Configure token rate-limit",
+            "Set HF_HOME cache directory",
+            "Fix npm_config_registry lookup",
+            "Fix `sk-` false positive",
             "akiaman and aizabeta and eyjword",
         ];
         for title in ordinary_titles {
@@ -1387,6 +1463,8 @@ mod tests {
             ["npm_", "abcdefghijklmnop1234"].concat(),
             ["hf_", "abcdefghij1234567890"].concat(),
             ["shpat_", "abcdefghij1234567890"].concat(),
+            ["AK", "IAIOSFODNN7EXAMPLE"].concat(),
+            ["AI", "zaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"].concat(),
         ];
         for secret in &secret_prefixes {
             assert!(
@@ -1396,18 +1474,106 @@ mod tests {
             assert!(!redact_secrets(secret).contains(secret));
         }
 
+        let pct_encoded = format!(
+            "curl https://gitlab.com/api?auth%3D{}",
+            ["glpat-", "abcdefghij1234567890"].concat()
+        );
+        assert!(super::has_credential_marker(&pct_encoded));
+
         let mixed_basic = ["dXN", "lcj", "pw", "YXNz"].concat();
         assert!(super::has_credential_marker(&format!(
             "Basic {mixed_basic}"
         )));
         let short_basic = ["dT", "pw"].concat();
-        assert!(super::has_credential_marker(&format!(
-            "Basic {short_basic}"
-        )));
-        assert!(!redact_secrets(&format!("Basic {short_basic}")).contains(&short_basic));
-        assert!(super::has_credential_marker(&format!(
-            "Check `Basic {short_basic}`"
-        )));
+        for variant in [
+            format!("Basic {short_basic}"),
+            format!("Check `Basic {short_basic}`"),
+            format!("Auth Basic \"{short_basic}\" test"),
+        ] {
+            assert!(super::has_credential_marker(&variant), "{variant}");
+            assert!(
+                !redact_secrets(&variant).contains(&short_basic),
+                "{variant}"
+            );
+        }
+        assert!(super::has_credential_marker(
+            "Use token \"my secret passphrase\" in prod"
+        ));
+        assert!(
+            !redact_secrets("Use token \"my secret passphrase\" in prod")
+                .contains("my secret passphrase")
+        );
+        assert!(super::has_credential_marker(
+            "Deploy with token supersecretkey now"
+        ));
+        assert!(super::has_credential_marker("token deadbeefcafe"));
+    }
+
+    #[test]
+    fn write_within_budget_skips_when_expired_or_claimed() {
+        use std::sync::atomic::AtomicU8;
+        use std::time::{Duration, Instant};
+
+        let mut buf = Vec::new();
+        let expired_state = AtomicU8::new(super::STATE_DONE);
+        assert!(!super::write_within_budget(
+            b"{\"ok\":true}",
+            Instant::now(),
+            Duration::from_secs(5),
+            &expired_state,
+            &mut buf,
+        ));
+        assert!(buf.is_empty());
+
+        let running_state = AtomicU8::new(super::STATE_RUNNING);
+        let past = Instant::now() - Duration::from_secs(2);
+        assert!(!super::write_within_budget(
+            b"{\"ok\":true}",
+            past,
+            Duration::from_secs(1),
+            &running_state,
+            &mut buf,
+        ));
+        assert!(buf.is_empty());
+
+        assert!(super::write_within_budget(
+            b"{\"ok\":true}",
+            Instant::now(),
+            Duration::from_secs(5),
+            &running_state,
+            &mut buf,
+        ));
+        assert_eq!(buf, b"{\"ok\":true}");
+    }
+
+    #[test]
+    fn same_repo_cached_reuses_cached_result_without_rechecking_fs() {
+        use std::collections::HashMap;
+        use std::fs;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("cached-repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let key = super::repo_key(&repo).expect("repo key");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let mut cache = HashMap::new();
+        assert!(super::same_repo_cached(&repo_str, Some(&key), &mut cache));
+        // Point cache at a different path whose filesystem check would fail if uncached.
+        cache.insert("/nonexistent/cached/path".to_string(), true);
+        assert!(super::same_repo_cached(
+            "/nonexistent/cached/path",
+            Some(&key),
+            &mut cache
+        ));
     }
 
     #[test]

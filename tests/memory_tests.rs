@@ -5782,3 +5782,563 @@ fn hook_e2e_session_start_prefers_titled_sessions_over_untitled_codex_runs() {
         );
     }
 }
+
+#[test]
+fn hook_e2e_recall_prefers_subject_over_40_intro_decoys() {
+    let home = hook_home();
+    let cwd = hook_cwd(&home);
+    let intro_terms: Vec<_> = (0..40).map(|i| format!("introterm{i:02}")).collect();
+    let intro_content = intro_terms.join(" ");
+    for index in 0..40 {
+        add_hook_session_turn(
+            &home,
+            &format!("claude:intro-{index:02}"),
+            "claude",
+            &cwd,
+            "Intro decoy session",
+            "assistant",
+            &intro_content,
+        );
+    }
+    for index in 0..41 {
+        add_hook_session_turn(
+            &home,
+            &format!("claude:subject-{index:02}"),
+            "claude",
+            &cwd,
+            "SQLite WAL locks",
+            "assistant",
+            "Fixed SQLite WAL locks by tuning busy_timeout and checkpointing.",
+        );
+    }
+
+    let prompt = format!(
+        "how did we {} SQLite WAL locks last time",
+        intro_terms.join(" ")
+    );
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": cwd,
+            "hookEventName": "UserPromptSubmit",
+            "prompt": prompt
+        }),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("claude:subject-"),
+        "expected subject sessions in recall output: {stdout}"
+    );
+    assert!(
+        !stdout.contains("claude:intro-"),
+        "intro decoys should not displace subject sessions: {stdout}"
+    );
+}
+
+#[test]
+fn hook_e2e_recall_keeps_rare_subject_before_trailing_generic_words() {
+    let home = hook_home();
+    let cwd = hook_cwd(&home);
+    for index in 0..2 {
+        add_hook_session_turn(
+            &home,
+            &format!("claude:oauthpkce-{index}"),
+            "claude",
+            &cwd,
+            "OAuth PKCE refresh",
+            "assistant",
+            "Implemented oauthpkce token refresh flow",
+        );
+    }
+    for index in 0..3 {
+        add_hook_session_turn(
+            &home,
+            &format!("claude:generic-{index}"),
+            "claude",
+            &cwd,
+            "Auth middleware",
+            "assistant",
+            "Added log rotation and basic auth middleware",
+        );
+        add_hook_session_turn(
+            &home,
+            &format!("claude:timer-{index}"),
+            "claude",
+            &cwd,
+            "Refresh timer",
+            "assistant",
+            "Updated token refresh timer",
+        );
+    }
+
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": cwd,
+            "hookEventName": "UserPromptSubmit",
+            "prompt": "why did we choose oauthpkce token refresh rotation in auth middleware last time"
+        }),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let rare_pos = stdout
+        .find("claude:oauthpkce-")
+        .expect("rarest subject term must appear in recall output");
+    if let Some(generic_pos) = stdout.find("claude:generic-") {
+        assert!(
+            rare_pos < generic_pos,
+            "rarest subject must rank ahead of trailing generic hits: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn hook_e2e_recall_ignores_tool_only_tail_tokens_in_weighted_mode() {
+    let home = hook_home();
+    let cwd = hook_cwd(&home);
+    for index in 0..5 {
+        add_hook_session_turn(
+            &home,
+            &format!("claude:deadlock-{index}"),
+            "claude",
+            &cwd,
+            "SQLite WAL deadlock",
+            "assistant",
+            "Resolved sqlite wal deadlock by setting busy_timeout",
+        );
+    }
+    add_hook_session_turn(
+        &home,
+        "claude:tool-only",
+        "claude",
+        &cwd,
+        "Tool output",
+        "tool_result",
+        "errcode701 errcode702 errcode703 errcode704 errcode705 errcode706 errcode707 errcode708",
+    );
+
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": cwd,
+            "hookEventName": "UserPromptSubmit",
+            "prompt": "how did we fix the sqlite wal deadlock when errcode701 errcode702 errcode703 errcode704 errcode705 errcode706 errcode707 errcode708 appeared last time"
+        }),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("claude:deadlock-"),
+        "tool-only tail tokens must not starve prose recall: {stdout}"
+    );
+}
+
+#[test]
+fn hook_e2e_recall_preserves_same_repo_fallback_ahead_of_three_off_repo_anchors() {
+    let home = hook_home();
+    let cwd = hook_cwd(&home);
+    add_hook_session_turn(
+        &home,
+        "claude:local",
+        "claude",
+        &cwd,
+        "Local needle",
+        "assistant",
+        "Investigated localneedle in this repository.",
+    );
+
+    let other_repo = home.path().join("other-repo");
+    fs::create_dir_all(&other_repo).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&other_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let other_cwd = other_repo.to_string_lossy().into_owned();
+    for (idx, word) in ["alphaomega", "bethomega", "gammaomega"].iter().enumerate() {
+        add_hook_session_turn(
+            &home,
+            &format!("claude:remote-{idx}"),
+            "claude",
+            &other_cwd,
+            word,
+            "assistant",
+            word,
+        );
+    }
+
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": cwd,
+            "hookEventName": "UserPromptSubmit",
+            "prompt": "how did we localneedle alphaomega bethomega gammaomega last time"
+        }),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let local_pos = stdout
+        .find("claude:local")
+        .expect("same-repo fallback hit must appear in recall output");
+    if let Some(remote_pos) = stdout.find("claude:remote-") {
+        assert!(
+            local_pos < remote_pos,
+            "same-repo fallback hit must rank before off-repo anchors: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn hook_e2e_recall_skips_oversized_posting_candidate_without_charging_budget() {
+    let home = hook_home();
+    let cwd = hook_cwd(&home);
+    let db = home.path().join("sessions.sqlite");
+    let mut conn = Connection::open(&db).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO sessions
+         (session_id, harness, profile, project_path, title, started_at, updated_at, source_path, turn_count, is_subagent)
+         VALUES ('claude:prose-noise', 'claude', 'default', ?1, 'Noise', '2026-11-19T10:00:00Z', '2026-11-19T10:00:00Z', '/fixture', 34000, 1)",
+        rusqlite::params![cwd],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO sessions
+         (session_id, harness, profile, project_path, title, started_at, updated_at, source_path, turn_count)
+         VALUES ('claude:budget-subject', 'claude', 'default', ?1, 'Budget subject', '2026-11-20T10:00:00Z', '2026-11-20T10:00:00Z', '/fixture', 4000)",
+        rusqlite::params![cwd],
+    )
+    .unwrap();
+    {
+        let mut insert_turn = tx
+            .prepare(
+                "INSERT INTO turns(session_id, seq, timestamp, role, content)
+                 VALUES (?1, ?2, '2026-11-19T10:00:00Z', 'assistant', ?3)",
+            )
+            .unwrap();
+        let mut insert_fts = tx
+            .prepare("INSERT INTO turns_fts(rowid, prose, tool, thinking) VALUES (?1, ?2, '', '')")
+            .unwrap();
+        for seq in 1..=34_000i64 {
+            insert_turn
+                .execute(rusqlite::params![
+                    "claude:prose-noise",
+                    seq,
+                    "tailword01 tailword02 tailword03"
+                ])
+                .unwrap();
+            let rowid = tx.last_insert_rowid();
+            insert_fts
+                .execute(rusqlite::params![rowid, "tailword01 tailword02 tailword03"])
+                .unwrap();
+        }
+        // Seed 4,000 prose turns so effective_doc(oversizedbudgetneedle) > effective_doc(tailword01..03)
+        // at dist_from_end = 153, ensuring the candidate sits after the oversized 3rd tailword.
+        for seq in 1..=4_000i64 {
+            insert_turn
+                .execute(rusqlite::params![
+                    "claude:budget-subject",
+                    seq,
+                    "Fixed oversizedbudgetneedle in recall."
+                ])
+                .unwrap();
+            let rowid = tx.last_insert_rowid();
+            insert_fts
+                .execute(rusqlite::params![
+                    rowid,
+                    "Fixed oversizedbudgetneedle in recall."
+                ])
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    drop(conn);
+
+    let unindexed_gap: Vec<_> = (0..150).map(|i| format!("unindexedgap{i:03}")).collect();
+    let prompt = format!(
+        "how did we oversizedbudgetneedle {} tailword01 tailword02 tailword03 last time",
+        unindexed_gap.join(" ")
+    );
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": cwd,
+            "hookEventName": "UserPromptSubmit",
+            "prompt": prompt
+        }),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("claude:budget-subject"),
+        "affordable subject term after oversized posting candidate should be found: {stdout}"
+    );
+}
+
+#[test]
+fn hook_e2e_pointer_titles_keep_ordinary_words_and_withhold_tokens() {
+    let home = hook_home();
+    let cwd = hook_cwd(&home);
+    let ordinary_cases = [
+        (
+            "claude:ord-1",
+            "Fix task-runner crash",
+            "2026-12-07T05:00:00Z",
+        ),
+        (
+            "claude:ord-2",
+            "Set HF_HOME cache directory",
+            "2026-12-07T04:00:00Z",
+        ),
+        (
+            "claude:ord-3",
+            "Fix npm_config_registry lookup",
+            "2026-12-07T03:00:00Z",
+        ),
+        (
+            "claude:ord-4",
+            "Basic TypeScript setup",
+            "2026-12-07T02:00:00Z",
+        ),
+        (
+            "claude:ord-5",
+            "Configure token rate-limit",
+            "2026-12-07T01:00:00Z",
+        ),
+    ];
+    let conn = Connection::open(home.path().join("sessions.sqlite")).unwrap();
+    conn.execute("UPDATE sessions SET turn_count = 0", [])
+        .unwrap();
+    drop(conn);
+    for (id, title, ts) in ordinary_cases {
+        add_hook_session_turn(&home, id, "claude", &cwd, title, "user", "ordinary");
+        let conn = Connection::open(home.path().join("sessions.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE session_id = ?2",
+            rusqlite::params![ts, id],
+        )
+        .unwrap();
+    }
+
+    let ordinary_out = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": cwd,
+            "hookEventName": "SessionStart"
+        }),
+    );
+    let ordinary_text = hook_text(&ordinary_out.stdout, "claude");
+    for (_, title, _) in ordinary_cases {
+        assert!(
+            ordinary_text.contains(title),
+            "ordinary title {title:?} was unexpectedly withheld: {ordinary_text}"
+        );
+    }
+    assert!(!ordinary_text.contains("title withheld"), "{ordinary_text}");
+
+    let secret_home = hook_home();
+    let secret_cwd = hook_cwd(&secret_home);
+    let conn = Connection::open(secret_home.path().join("sessions.sqlite")).unwrap();
+    conn.execute("UPDATE sessions SET turn_count = 0", [])
+        .unwrap();
+    drop(conn);
+    let short_basic = ["dT", "pw"].concat();
+    let glpat = ["glpat-", "abcdefghij1234567890"].concat();
+    let secret_titles = [
+        (format!("Use {glpat} in env"), glpat.clone()),
+        (format!("Check `Basic {short_basic}`"), short_basic.clone()),
+        (
+            format!("Auth Basic \"{short_basic}\" test"),
+            short_basic.clone(),
+        ),
+        (
+            "Use token \"my secret passphrase\" in prod".to_string(),
+            "my secret passphrase".to_string(),
+        ),
+        (format!("curl https://gitlab.com/api?auth%3D{glpat}"), glpat),
+    ];
+    for (idx, (title, _)) in secret_titles.iter().enumerate() {
+        let id = format!("claude:sec-{idx}");
+        add_hook_session_turn(
+            &secret_home,
+            &id,
+            "claude",
+            &secret_cwd,
+            title,
+            "user",
+            "secret",
+        );
+        let conn = Connection::open(secret_home.path().join("sessions.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE session_id = ?2",
+            rusqlite::params![format!("2026-12-07T0{idx}:00:00Z"), id],
+        )
+        .unwrap();
+    }
+    let secret_out = run_hook(
+        &secret_home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": secret_cwd,
+            "hookEventName": "SessionStart"
+        }),
+    );
+    let secret_text = hook_text(&secret_out.stdout, "claude");
+    assert_eq!(
+        secret_text.matches("title withheld").count(),
+        secret_titles.len(),
+        "every secret fixture must be withheld: {secret_text}"
+    );
+    for (_, leaked) in &secret_titles {
+        assert!(
+            !secret_text.contains(leaked),
+            "secret {leaked:?} leaked: {secret_text}"
+        );
+    }
+}
+
+#[test]
+fn hook_e2e_watchdog_exits_even_when_stdout_pipe_is_full() {
+    let home = hook_home();
+    let db = home.path().join("sessions.sqlite");
+    let payload = serde_json::json!({
+        "session_id": "claude:current",
+        "cwd": hook_cwd(&home),
+        "hookEventName": "SessionStart"
+    });
+
+    let (reader, mut filler) = std::io::pipe().unwrap();
+    let child_stdout = filler.try_clone().unwrap();
+    let filler_thread = std::thread::spawn(move || {
+        let chunk = [b'x'; 4096];
+        while filler.write_all(&chunk).is_ok() {}
+    });
+    // Allow filler thread to saturate the OS pipe buffer before spawning the hook.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let mut child = Command::new(bin())
+        .args([
+            "hook",
+            "claude",
+            "--db",
+            db.to_str().unwrap(),
+            "--budget-ms",
+            "300",
+        ])
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(child_stdout))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(2) {
+            let _ = child.kill();
+            drop(reader);
+            let _ = filler_thread.join();
+            panic!("hook with full stdout pipe outlived its 300ms watchdog");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let elapsed = started.elapsed();
+    drop(reader);
+    let _ = filler_thread.join();
+    assert!(status.success());
+    assert!(
+        elapsed < std::time::Duration::from_millis(900),
+        "full-pipe hook should exit near budget+grace, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn hook_e2e_session_start_emits_collected_pointers_before_soft_deadline() {
+    let home = hook_home();
+    let cwd = hook_cwd(&home);
+    let db = home.path().join("sessions.sqlite");
+    let mut conn = Connection::open(&db).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute("UPDATE sessions SET turn_count = 0", [])
+        .unwrap();
+    tx.execute(
+        "INSERT INTO sessions
+         (session_id, harness, profile, project_path, title, started_at, updated_at, source_path, turn_count)
+         VALUES ('claude:hit-1', 'claude', 'default', ?1, 'Newest matching session', '2026-12-07T12:00:00Z', '2026-12-07T12:00:00Z', '/fixture', 20)",
+        rusqlite::params![cwd],
+    )
+    .unwrap();
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO sessions
+                 (session_id, harness, profile, project_path, title, started_at, updated_at, source_path, turn_count)
+                 VALUES (?1, 'claude', 'default', ?2, 'Other repo', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '/fixture', 20)",
+            )
+            .unwrap();
+        for idx in 0..80_000i64 {
+            insert
+                .execute(rusqlite::params![
+                    format!("claude:other-{idx:06}"),
+                    format!("/nonexistent/other-repo-{idx}")
+                ])
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    drop(conn);
+
+    let payload = serde_json::json!({
+        "session_id": "claude:current",
+        "cwd": cwd,
+        "hookEventName": "SessionStart"
+    });
+    let mut child = Command::new(bin())
+        .args([
+            "hook",
+            "claude",
+            "--db",
+            db.to_str().unwrap(),
+            "--budget-ms",
+            "150",
+        ])
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    stdin.write_all(payload.to_string().as_bytes()).unwrap();
+    drop(stdin);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let text = hook_text(&output.stdout, "claude");
+    assert!(
+        text.contains("claude:hit-1"),
+        "already-collected pointer must be emitted before soft deadline: {text}"
+    );
+}
