@@ -365,20 +365,11 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
     Ok(map)
 }
 
-fn expected_session_id(item: &DiscoveredFile) -> Option<String> {
-    (item.harness == Harness::Agy).then(|| agy_session_id(&item.profile, &item.native_hint))
-}
-
-fn drop_sessions(conn: &mut Connection, session_ids: &[String], fts_mode: FtsMode) -> Result<(), String> {
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("Failed to begin transaction: {e}"))?;
-    for sid in session_ids {
-        delete_session_turns(&tx, sid, fts_mode)?;
-        tx.execute("DELETE FROM sessions WHERE session_id = ?1", [sid])
-            .map_err(|e| format!("Failed to delete session {sid}: {e}"))?;
-    }
-    tx.commit().map_err(|e| format!("Failed to commit: {e}"))
+fn id_changed(item: &DiscoveredFile, wm: Option<&Watermark>) -> bool {
+    let Some(wm) = wm else {
+        return false;
+    };
+    item.harness == Harness::Agy && agy_session_id(&item.profile, &item.native_hint) != wm.session_id
 }
 
 fn commit_chunk(
@@ -730,18 +721,17 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
 
     let files_discovered = discovered.len();
 
-    // A file whose session id changed since it was indexed (an agy profile now namespaces its ids) is
-    // re-read from the start, and its rows under the old id are dropped.
-    let renamed_ids: Vec<String> = discovered
+    // A file indexed under a session id it no longer maps to (an isolated agy profile now namespaces its
+    // ids) is left untouched: appending under the new id would split the session, and deleting the old
+    // rows in place can drop turns another file shares. `sync --rebuild` re-indexes it cleanly.
+    let renamed = discovered
         .iter()
-        .filter_map(|item| {
-            let wm = watermarks.get(item.path.to_string_lossy().as_ref())?;
-            let expected = expected_session_id(item)?;
-            (expected != wm.session_id).then(|| wm.session_id.clone())
-        })
-        .collect();
-    if !renamed_ids.is_empty() {
-        drop_sessions(&mut conn, &renamed_ids, args.fts_mode)?;
+        .filter(|item| id_changed(item, watermarks.get(item.path.to_string_lossy().as_ref())))
+        .count();
+    if renamed > 0 {
+        eprintln!(
+            "WARN: {renamed} indexed session file(s) now map to a different session id; run `search-sessions sync --rebuild` to re-index them"
+        );
     }
 
     // Filter out files whose (file_size, mtime_ns) match their recorded watermark
@@ -753,8 +743,8 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
             let mtime_ns = mtime_to_ns(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
             let key = item.path.to_string_lossy();
             if let Some(wm) = watermarks.get(key.as_ref()) {
-                if expected_session_id(item).is_some_and(|id| id != wm.session_id) {
-                    return Some((item, None));
+                if id_changed(item, Some(wm)) {
+                    return None;
                 }
                 if wm.file_size == size && wm.mtime_ns == mtime_ns {
                     return None;

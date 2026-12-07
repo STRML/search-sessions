@@ -816,7 +816,7 @@ fn test_file_list_agy_profile_without_dot_uses_its_launcher() {
 }
 
 #[test]
-fn test_reindexes_agy_session_whose_id_changed() {
+fn test_agy_session_whose_id_changed_waits_for_rebuild() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
     write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-7", "/Users/test/kevin", "renamed_needle");
@@ -824,37 +824,28 @@ fn test_reindexes_agy_session_whose_id_changed() {
     let list = home.join("files.tsv");
     fs::write(&list, format!("agy\tantigravity-cli\t{}\n", transcript.display())).unwrap();
     let db = home.join("idx.sqlite");
+    let sync = |extra: &[&str]| {
+        let out = Command::new(bin())
+            .env("HOME", home)
+            .args(["sync", "--db", db.to_str().unwrap(), "--json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let old_row = row("agy:conv-7", "antigravity-cli", "/Users/test/kevin", "cd /Users/test/kevin && agy --conversation conv-7");
 
-    let old = Command::new(bin())
-        .env("HOME", home)
-        .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list.to_str().unwrap(), "--json"])
-        .output()
-        .unwrap();
-    assert!(old.status.success(), "sync failed: {}", String::from_utf8_lossy(&old.stderr));
-    assert_eq!(agy_rows(&db)[0].0, "agy:conv-7");
+    sync(&["--file-list", list.to_str().unwrap()]);
+    assert_eq!(agy_rows(&db), vec![old_row.clone()]);
 
-    let new = Command::new(bin())
-        .env("HOME", home)
-        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
-        .output()
-        .unwrap();
-    assert!(new.status.success(), "sync failed: {}", String::from_utf8_lossy(&new.stderr));
+    let stderr = sync(&["--harness", "agy"]);
+    assert!(stderr.contains("sync --rebuild"), "no rebuild hint: {stderr}");
+    assert_eq!(agy_rows(&db), vec![old_row], "an id change must not touch the indexed rows");
+
+    sync(&["--harness", "agy", "--rebuild"]);
     assert_eq!(
         agy_rows(&db),
         vec![row("agy:sigint:conv-7", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-7")]
     );
-
-    let conn = Connection::open(&db).unwrap();
-    conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')", []).unwrap();
-    let orphans: i64 = conn
-        .query_row("SELECT COUNT(*) FROM turns WHERE session_id = 'agy:conv-7'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(orphans, 0);
-    let hit = Command::new(bin())
-        .env("HOME", home)
-        .args(["fts", "--db", db.to_str().unwrap(), "--no-sync", "--json", "renamed_needle"])
-        .output()
-        .unwrap();
-    let hj: Value = serde_json::from_slice(&hit.stdout).unwrap();
-    assert_eq!(hj["hits"].as_array().unwrap().len(), 1);
 }
