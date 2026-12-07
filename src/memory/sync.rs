@@ -11,9 +11,9 @@ use crate::claude_config_dirs;
 
 use super::db::{delete_session_turns, open_write};
 use super::parsers::{
-    AgySummary, ClaudeIndexMeta, SessionPatch, classify_skip_reason, load_agy_summaries,
-    load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file, parse_codex_file,
-    parse_omp_file,
+    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, classify_skip_reason,
+    load_agy_summaries, load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file,
+    parse_codex_file, parse_omp_file, valid_agy_conv_id,
 };
 use super::{FtsMode, Harness, SyncArgs, default_db_path};
 
@@ -72,13 +72,30 @@ fn codex_config_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn agy_base_dir() -> Option<PathBuf> {
-    let dir = dirs::home_dir()?.join(".gemini").join("antigravity-cli");
-    if dir.join("brain").is_dir() {
-        Some(dir)
-    } else {
-        None
-    }
+/// The default agy profile plus every isolated `~/.agy-<name>` home (e.g. `~/.agy-sigint`).
+fn agy_base_dirs() -> Vec<(String, PathBuf)> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let mut profiles: Vec<(String, PathBuf)> = fs::read_dir(&home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            agy_isolated_launcher(&name)
+                .is_some()
+                .then(|| (name, e.path().join(".gemini").join("antigravity-cli")))
+        })
+        .collect();
+    profiles.sort();
+    let mut roots = vec![(
+        "antigravity-cli".to_string(),
+        home.join(".gemini").join("antigravity-cli"),
+    )];
+    roots.extend(profiles);
+    roots.retain(|(_, dir)| dir.join("brain").is_dir());
+    roots
 }
 
 fn omp_session_roots() -> Vec<(String, PathBuf)> {
@@ -133,7 +150,7 @@ fn walk_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
 fn discover_files(
     harnesses: &HashSet<Harness>,
     since_cutoff: Option<SystemTime>,
-) -> (Vec<DiscoveredFile>, Vec<PathBuf>, Option<PathBuf>) {
+) -> (Vec<DiscoveredFile>, Vec<PathBuf>) {
     let mut found = Vec::new();
     let claude_dirs = if harnesses.contains(&Harness::Claude) {
         claude_config_dirs()
@@ -182,13 +199,13 @@ fn discover_files(
         }
     }
 
-    let agy_dir = if harnesses.contains(&Harness::Agy) {
-        agy_base_dir()
+    let agy_roots = if harnesses.contains(&Harness::Agy) {
+        agy_base_dirs()
     } else {
-        None
+        Vec::new()
     };
 
-    if let Some(ref base) = agy_dir {
+    for (profile, base) in &agy_roots {
         let brain = base.join("brain");
         if let Ok(entries) = fs::read_dir(&brain) {
             for entry in entries.flatten() {
@@ -199,6 +216,9 @@ fn discover_files(
                     continue;
                 }
                 let conv_id = entry.file_name().to_string_lossy().into_owned();
+                if !valid_agy_conv_id(&conv_id) {
+                    continue;
+                }
                 let logs = entry.path().join(".system_generated").join("logs");
                 let full = logs.join("transcript_full.jsonl");
                 let compact = logs.join("transcript.jsonl");
@@ -211,7 +231,7 @@ fn discover_files(
                 };
                 found.push(DiscoveredFile {
                     harness: Harness::Agy,
-                    profile: "antigravity-cli".to_string(),
+                    profile: profile.clone(),
                     config_dir: base.clone(),
                     native_hint: conv_id,
                     path: target,
@@ -245,15 +265,29 @@ fn discover_files(
     }
 
     found.sort_by(|a, b| a.path.cmp(&b.path));
-    (found, claude_dirs, agy_dir)
+    (found, claude_dirs)
 }
 
-fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>, Option<PathBuf>), String> {
+/// The profile an agy transcript belongs to, read from where it lives rather than from a list label:
+/// `~/.agy-<name>/.gemini/antigravity-cli` -> `.agy-<name>`, `<home>/.gemini/antigravity-cli` -> `antigravity-cli`.
+fn agy_profile_for_base(base: &Path) -> String {
+    let gemini = base.parent();
+    let home_name = gemini
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if agy_isolated_launcher(&home_name).is_some() {
+        return home_name;
+    }
+    "antigravity-cli".to_string()
+}
+
+fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>), String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read --file-list {}: {e}", path.display()))?;
     let mut found = Vec::new();
     let mut claude_dirs = HashSet::new();
-    let mut agy_dir: Option<PathBuf> = None;
 
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
@@ -269,7 +303,7 @@ fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>, Opt
         }
         let harness = Harness::from_str_opt(cols[0])
             .ok_or_else(|| format!("Unknown harness '{}' at line {}", cols[0], idx + 1))?;
-        let profile = cols[1].to_string();
+        let mut profile = cols[1].to_string();
         let file_path = PathBuf::from(cols[2]);
 
         let (config_dir, native_hint) = match harness {
@@ -303,15 +337,15 @@ fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>, Opt
                     .and_then(|p| p.parent())
                     .and_then(|p| p.parent())
                     .map(Path::to_path_buf)
-                    .or_else(agy_base_dir)
                     .unwrap_or_else(|| PathBuf::from("/"));
-                if agy_dir.is_none() {
-                    agy_dir = Some(base.clone());
-                }
+                profile = agy_profile_for_base(&base);
                 (base, conv_id)
             }
         };
 
+        if harness == Harness::Agy && !valid_agy_conv_id(&native_hint) {
+            continue;
+        }
         found.push(DiscoveredFile {
             harness,
             profile,
@@ -321,7 +355,7 @@ fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>, Opt
         });
     }
 
-    Ok((found, claude_dirs.into_iter().collect(), agy_dir))
+    Ok((found, claude_dirs.into_iter().collect()))
 }
 
 fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, String> {
@@ -693,7 +727,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         .since_days
         .map(|d| SystemTime::now() - Duration::from_secs(d * 86_400));
 
-    let (discovered, claude_dirs, agy_dir) = if let Some(ref fl) = args.file_list {
+    let (discovered, claude_dirs) = if let Some(ref fl) = args.file_list {
         load_file_list(fl)?
     } else {
         discover_files(&harnesses, since_cutoff)
@@ -730,14 +764,15 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
     } else {
         HashMap::new()
     };
-    let agy_summaries: HashMap<String, AgySummary> = if has_dirty_agy {
-        agy_dir
-            .as_deref()
-            .map(load_agy_summaries)
-            .unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
+    let mut agy_summaries: HashMap<PathBuf, HashMap<String, AgySummary>> = HashMap::new();
+    if has_dirty_agy {
+        for (d, _) in dirty.iter().filter(|(d, _)| d.harness == Harness::Agy) {
+            agy_summaries
+                .entry(d.config_dir.clone())
+                .or_insert_with(|| load_agy_summaries(&d.config_dir));
+        }
+    }
+    let no_agy_summaries = HashMap::new();
 
     let mut files_synced = 0usize;
     let mut files_skipped_noise = 0usize;
@@ -821,11 +856,12 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                     ),
                     Harness::Agy => parse_agy_file(
                         &item.path,
+                        &item.profile,
                         &item.native_hint,
                         offset,
                         next_seq,
                         args.tool_result_cap,
-                        &agy_summaries,
+                        agy_summaries.get(&item.config_dir).unwrap_or(&no_agy_summaries),
                     ),
                     Harness::Omp => parse_omp_file(
                         &item.path,
@@ -836,6 +872,9 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                     ),
                 }?;
 
+                if let Some(w) = wm.filter(|_| item.harness == Harness::Agy) {
+                    patch.session_id.clone_from(&w.session_id);
+                }
                 if patch.full_replace && patch.skip_reason.is_none() {
                     if let Some(reason) = classify_skip_reason(
                         patch.harness,
