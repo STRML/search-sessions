@@ -1683,3 +1683,840 @@ fn test_default_profile_parent_does_not_hijack_isolated_profile_child() {
     assert_eq!(read_json["is_subagent"], true);
     assert_eq!(read_json["parent_session_id"], "agy:sigint:parent-2");
 }
+
+fn watermark_tuple(db: &std::path::Path, source_path: &std::path::Path) -> (i64, i64, i64, i64, i64) {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row(
+        "SELECT file_size, mtime_ns, byte_offset, last_seq, skipped
+         FROM sync_watermarks WHERE source_path = ?1",
+        [source_path.to_str().unwrap()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+    .unwrap()
+}
+
+fn turn_count_for(db: &std::path::Path, session_id: &str) -> i64 {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+        [session_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn assert_fts_integrity(db: &std::path::Path) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')", [])
+        .expect("FTS5 integrity-check failed");
+}
+
+#[test]
+fn test_refuses_full_replace_on_shrunk_malformed_transcript() {
+    let tmp = TempDir::new().unwrap();
+    let file_list = write_fixture_corpus(&tmp);
+    let db = tmp.path().join("malformed.sqlite");
+
+    let run_sync = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                file_list.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sync failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Initial sync indexes all 5 real sessions + skips 3 noise sessions.
+    let j0 = run_sync();
+    assert_eq!(j0["files_synced"], 5);
+    assert_eq!(j0["files_errored"], 0);
+
+    let claude_file = tmp
+        .path()
+        .join(".claude/projects/-Users-test-myapp/sess-claude-1.jsonl");
+    let agy_file = tmp
+        .path()
+        .join(".gemini/antigravity-cli/brain/agy-conv-3/.system_generated/logs/transcript_full.jsonl");
+    let codex_file = tmp
+        .path()
+        .join(".codex/sessions/2026/11/21/rollout-2026-11-21T12-00-00-codex-uuid-2.jsonl");
+    let omp_file = tmp
+        .path()
+        .join(".omp/agent/sessions/-test-ompapp/2026-11-23T10-00-00-000Z_omp-uuid-4.jsonl");
+
+    let claude_wm_before = watermark_tuple(&db, &claude_file);
+    let agy_wm_before = watermark_tuple(&db, &agy_file);
+    let codex_wm_before = watermark_tuple(&db, &codex_file);
+    let omp_wm_before = watermark_tuple(&db, &omp_file);
+
+    let claude_turns_before = turn_count_for(&db, "claude:sess-claude-1");
+    let agy_turns_before = turn_count_for(&db, "agy:agy-conv-3");
+    let codex_turns_before = turn_count_for(&db, "codex:codex-uuid-2");
+    let omp_turns_before = turn_count_for(&db, "omp:omp-uuid-4");
+    assert!(claude_turns_before >= 4);
+    assert!(agy_turns_before >= 4);
+    assert!(codex_turns_before >= 4);
+    assert!(omp_turns_before >= 4);
+
+    // 1. Shrink Claude file with a surviving "Warmup" turn (which would match classify_skip_reason
+    // if malformed_lines weren't checked) AND a malformed line that does NOT match claude_line_maybe_relevant.
+    fs::write(
+        &claude_file,
+        concat!(
+            "{\"type\":\"user\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T10:00:00Z\",\"message\":{\"content\":\"Warmup\"}}\n",
+            "{{{corrupt\n"
+        ),
+    )
+    .unwrap();
+
+    let j1 = run_sync();
+    assert_eq!(j1["files_errored"], 1, "shrunk malformed claude file must be refused");
+    assert_eq!(j1["files_synced"], 0, "refused file must not count as synced");
+    assert_eq!(j1["files_skipped_noise"], 0, "malformed shrink must not flip session to skipped");
+    assert_eq!(j1["files_skipped_unchanged"], 7);
+    assert_eq!(turn_count_for(&db, "claude:sess-claude-1"), claude_turns_before);
+    assert_eq!(sessions_matching(&db, "SQLSTATE_NEEDLE_778899"), vec!["claude:sess-claude-1"]);
+    assert_eq!(watermark_tuple(&db, &claude_file), claude_wm_before);
+    assert_fts_integrity(&db);
+
+    // Re-running sync while still corrupt must retry (NOT skip as unchanged).
+    let j1_retry = run_sync();
+    assert_eq!(j1_retry["files_errored"], 1);
+    assert_eq!(j1_retry["files_synced"], 0);
+    assert_eq!(j1_retry["files_skipped_unchanged"], 7);
+    assert_eq!(watermark_tuple(&db, &claude_file), claude_wm_before);
+
+    // Repair Claude file with valid JSONL (fewer turns, 0 malformed lines, plus a blank line): must succeed.
+    fs::write(
+        &claude_file,
+        concat!(
+            "{\"type\":\"user\",\"sessionId\":\"sess-claude-1\",\"cwd\":\"/Users/test/myapp\",\"timestamp\":\"2026-11-20T10:00:00Z\",\"message\":{\"content\":\"repaired_claude_needle_9001\"}}\n",
+            "   \n"
+        ),
+    )
+    .unwrap();
+    let j1_ok = run_sync();
+    assert_eq!(j1_ok["files_errored"], 0);
+    assert_eq!(j1_ok["files_synced"], 1);
+    assert_eq!(j1_ok["turns_added"], 1);
+    assert_eq!(turn_count_for(&db, "claude:sess-claude-1"), 1);
+    assert!(sessions_matching(&db, "SQLSTATE_NEEDLE_778899").is_empty());
+    assert_eq!(sessions_matching(&db, "repaired_claude_needle_9001"), vec!["claude:sess-claude-1"]);
+    assert_fts_integrity(&db);
+
+    // 2. Shrink Agy file with a truncated JSON line (no trailing newline),
+    // Codex file with a non-object JSON line (`[1,2,3]`),
+    // and OMP file with a corrupt line that does NOT match omp_line_maybe_relevant.
+    fs::write(
+        &agy_file,
+        concat!(
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T15:00:00Z\",\"content\":\"partial_agy_never_index\"}\n",
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"truncated_mid_write"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &codex_file,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-uuid-2\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"partial_codex_never_index\"}]}}\n",
+            "[1, 2, 3]\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &omp_file,
+        concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"omp-uuid-4\",\"timestamp\":\"2026-11-23T10:00:00Z\",\"cwd\":\"/Users/test/ompapp\"}\n",
+            "{\"type\":\"message\",\"timestamp\":\"2026-11-23T10:00:03Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"partial_omp_never_index\"}]}}\n",
+            "NOT_JSON_AT_ALL\n"
+        ),
+    )
+    .unwrap();
+
+    let j2 = run_sync();
+    assert_eq!(j2["files_errored"], 3, "agy, codex, and omp malformed shrinks must all be refused");
+    assert_eq!(j2["files_synced"], 0);
+    assert_eq!(j2["files_skipped_unchanged"], 5);
+    assert_eq!(turn_count_for(&db, "agy:agy-conv-3"), agy_turns_before);
+    assert_eq!(turn_count_for(&db, "codex:codex-uuid-2"), codex_turns_before);
+    assert_eq!(turn_count_for(&db, "omp:omp-uuid-4"), omp_turns_before);
+    assert_eq!(sessions_matching(&db, "LongMemEval"), vec!["agy:agy-conv-3"]);
+    assert_eq!(sessions_matching(&db, "codex_tool_needle_42"), vec!["codex:codex-uuid-2"]);
+    assert_eq!(sessions_matching(&db, "omp_unique_audit_token"), vec!["omp:omp-uuid-4"]);
+    assert!(sessions_matching(&db, "partial_agy_never_index").is_empty());
+    assert!(sessions_matching(&db, "partial_codex_never_index").is_empty());
+    assert!(sessions_matching(&db, "partial_omp_never_index").is_empty());
+    assert_eq!(watermark_tuple(&db, &agy_file), agy_wm_before);
+    assert_eq!(watermark_tuple(&db, &codex_file), codex_wm_before);
+    assert_eq!(watermark_tuple(&db, &omp_file), omp_wm_before);
+    assert_fts_integrity(&db);
+
+    // Repair all three files with clean valid JSONL -> next sync recovers cleanly.
+    fs::write(
+        &agy_file,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T16:00:00Z\",\"content\":\"repaired_agy_needle_9002\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        &codex_file,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-uuid-2\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"repaired_codex_needle_9003\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &omp_file,
+        concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"omp-uuid-4\",\"timestamp\":\"2026-11-23T10:00:00Z\",\"cwd\":\"/Users/test/ompapp\"}\n",
+            "{\"type\":\"message\",\"timestamp\":\"2026-11-23T10:00:03Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"repaired_omp_needle_9004\"}]}}\n"
+        ),
+    )
+    .unwrap();
+
+    let j2_ok = run_sync();
+    assert_eq!(j2_ok["files_errored"], 0);
+    assert_eq!(j2_ok["files_synced"], 3);
+    assert_eq!(j2_ok["turns_added"], 3);
+    assert_eq!(sessions_matching(&db, "repaired_agy_needle_9002"), vec!["agy:agy-conv-3"]);
+    assert_eq!(sessions_matching(&db, "repaired_codex_needle_9003"), vec!["codex:codex-uuid-2"]);
+    assert_eq!(sessions_matching(&db, "repaired_omp_needle_9004"), vec!["omp:omp-uuid-4"]);
+    assert_fts_integrity(&db);
+}
+
+#[test]
+fn test_refuses_full_replace_on_zero_byte_truncation() {
+    let tmp = TempDir::new().unwrap();
+    let file_list = write_fixture_corpus(&tmp);
+    let db = tmp.path().join("empty_trunc.sqlite");
+
+    let run_sync = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                file_list.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sync failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let j0 = run_sync();
+    assert_eq!(j0["files_synced"], 5);
+    assert_eq!(j0["files_errored"], 0);
+
+    let agy_file = tmp
+        .path()
+        .join(".gemini/antigravity-cli/brain/agy-conv-3/.system_generated/logs/transcript_full.jsonl");
+    let wm_before = watermark_tuple(&db, &agy_file);
+    let turns_before = turn_count_for(&db, "agy:agy-conv-3");
+    assert!(turns_before >= 4);
+
+    // Simulate O_TRUNC mid-write (0-byte file).
+    fs::write(&agy_file, "").unwrap();
+
+    let j1 = run_sync();
+    assert_eq!(j1["files_errored"], 1, "0-byte truncation of indexed session must be refused");
+    assert_eq!(j1["files_synced"], 0);
+    assert_eq!(j1["files_skipped_unchanged"], 7);
+    assert_eq!(turn_count_for(&db, "agy:agy-conv-3"), turns_before);
+    assert_eq!(sessions_matching(&db, "LongMemEval"), vec!["agy:agy-conv-3"]);
+    assert_eq!(watermark_tuple(&db, &agy_file), wm_before);
+    assert_fts_integrity(&db);
+
+    // Next sync while still 0 bytes must still retry and refuse (not skip as unchanged).
+    let j2 = run_sync();
+    assert_eq!(j2["files_errored"], 1);
+    assert_eq!(j2["files_synced"], 0);
+    assert_eq!(j2["files_skipped_unchanged"], 7);
+    assert_eq!(watermark_tuple(&db, &agy_file), wm_before);
+
+    // Once rewritten cleanly, sync recovers and replaces the old turns.
+    fs::write(
+        &agy_file,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T17:00:00Z\",\"content\":\"recovered_after_zero_trunc_9005\"}\n",
+    )
+    .unwrap();
+    let j3 = run_sync();
+    assert_eq!(j3["files_errored"], 0);
+    assert_eq!(j3["files_synced"], 1);
+    assert_eq!(j3["turns_added"], 1);
+    assert_eq!(turn_count_for(&db, "agy:agy-conv-3"), 1);
+    assert!(sessions_matching(&db, "LongMemEval").is_empty());
+    assert_eq!(sessions_matching(&db, "recovered_after_zero_trunc_9005"), vec!["agy:agy-conv-3"]);
+    assert_fts_integrity(&db);
+}
+
+#[test]
+fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+    let db = base.join("round1.sqlite");
+
+    // 1. Single long turn A in agy; 2. Codex session with real turns
+    let agy_logs = base.join(".gemini/antigravity-cli/brain/agy-eq-1/.system_generated/logs");
+    fs::create_dir_all(&agy_logs).unwrap();
+    let agy_file = agy_logs.join("transcript_full.jsonl");
+    let long_a = format!("turn_alpha_unique_1111 {}", "padding ".repeat(80));
+    fs::write(
+        &agy_file,
+        format!("{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T15:00:00Z\",\"content\":\"{long_a}\"}}\n"),
+    )
+    .unwrap();
+
+    let codex_dir = base.join(".codex/sessions/2026/11/21");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_file = codex_dir.join("rollout-2026-11-21T12-00-00-codex-guard-99.jsonl");
+    fs::write(
+        &codex_file,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-guard-99\",\"cwd\":\"/Users/test/codexapp\",\"timestamp\":\"2026-11-21T12:00:00Z\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"codex_original_preserved_2222\"}]}}\n",
+            "{\"timestamp\":\"2026-11-21T12:00:04Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"codex_original_reply_3333 with extra length so shrink triggers cleanly\"}]}}\n"
+        ),
+    )
+    .unwrap();
+
+    let list_path = base.join("files.tsv");
+    fs::write(
+        &list_path,
+        format!(
+            "agy\tantigravity-cli\t{}\ncodex\t.codex\t{}\n",
+            agy_file.display(),
+            codex_file.display()
+        ),
+    )
+    .unwrap();
+
+    let run_sync = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_path.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let j0 = run_sync();
+    assert_eq!(j0["files_synced"], 2);
+    assert_eq!(j0["files_errored"], 0);
+    let agy_orig_size = fs::metadata(&agy_file).unwrap().len();
+
+    // Case A (equal turn count + malformed line): shrink agy_file to 1 valid turn B + truncated turn A.
+    fs::write(
+        &agy_file,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T16:00:00Z\",\"content\":\"turn_beta_partial_4444\"}\n{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"truncated",
+    )
+    .unwrap();
+    assert!(fs::metadata(&agy_file).unwrap().len() < agy_orig_size);
+
+    // Case B (guardian_review header + trailing malformed line): must NOT skip-wipe indexed Codex turns.
+    fs::write(
+        &codex_file,
+        "{\"timestamp\":\"2026-11-21T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-guard-99\",\"thread_source\":\"guardian_review\"}}\n{{{broken_trailing_line\n",
+    )
+    .unwrap();
+
+    let j1 = run_sync();
+    assert_eq!(j1["files_errored"], 2, "both malformed replacements must be refused");
+    assert_eq!(j1["files_synced"], 0);
+    assert_eq!(j1["files_skipped_noise"], 0);
+    assert_eq!(sessions_matching(&db, "turn_alpha_unique_1111"), vec!["agy:agy-eq-1"]);
+    assert!(sessions_matching(&db, "turn_beta_partial_4444").is_empty());
+    assert_eq!(sessions_matching(&db, "codex_original_preserved_2222"), vec!["codex:codex-guard-99"]);
+    assert_fts_integrity(&db);
+
+    // Case C (refused replacement later rewritten LARGER than original byte_offset):
+    // must still full-replace from byte 0 (not seek to old offset as an append!).
+    let bigger_rewrite = format!(
+        "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T17:00:00Z\",\"content\":\"rewritten_head_token_5555 {}\"}}\n{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-22T17:00:01Z\",\"content\":\"rewritten_tail_token_6666\"}}\n",
+        "filler ".repeat(140)
+    );
+    fs::write(&agy_file, &bigger_rewrite).unwrap();
+    assert!(fs::metadata(&agy_file).unwrap().len() > agy_orig_size);
+
+    let j2 = run_sync();
+    assert_eq!(j2["files_synced"], 1);
+    assert_eq!(j2["files_errored"], 1, "codex is still malformed and refused");
+    assert!(sessions_matching(&db, "turn_alpha_unique_1111").is_empty(), "old turn A must be replaced");
+    assert_eq!(sessions_matching(&db, "rewritten_head_token_5555"), vec!["agy:agy-eq-1"], "new turn before old byte_offset must be indexed");
+    assert_eq!(sessions_matching(&db, "rewritten_tail_token_6666"), vec!["agy:agy-eq-1"]);
+    assert_eq!(turn_count_for(&db, "agy:agy-eq-1"), 2);
+    assert_fts_integrity(&db);
+
+    // Case D (appending a guardian_review record + malformed line to an already-indexed Codex file
+    // must NOT trigger a destructive full_replace skip), and Case E (shrinking a separate guardian
+    // file whose payload.id matches another indexed session B must keep filename-derived id G and
+    // never delete session B's turns).
+    let codex_b = codex_dir.join("rollout-2026-11-21T12-10-00-codex-session-b.jsonl");
+    let codex_g = codex_dir.join("rollout-2026-11-21T12-11-00-codex-guardian-g.jsonl");
+    fs::write(
+        &codex_b,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T12:10:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session-b\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:10:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"session_b_protected_7777\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &codex_g,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T12:11:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session-b\",\"thread_source\":\"guardian_review\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:11:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"guardian extra line for shrink\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let list_bg = base.join("files_bg.tsv");
+    fs::write(
+        &list_bg,
+        format!("codex\t.codex\t{}\ncodex\t.codex\t{}\n", codex_b.display(), codex_g.display()),
+    )
+    .unwrap();
+    let run_bg = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_bg.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync bg failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let jb0 = run_bg();
+    assert_eq!(jb0["files_synced"], 1);
+    assert_eq!(jb0["files_skipped_noise"], 1);
+    assert_eq!(sessions_matching(&db, "session_b_protected_7777"), vec!["codex:codex-session-b"]);
+
+    // Append a guardian session_meta + malformed line to codex_b, and shrink codex_g to valid guardian line
+    {
+        let mut f = OpenOptions::new().append(true).open(&codex_b).unwrap();
+        writeln!(
+            f,
+            "{{\"timestamp\":\"2026-11-21T12:12:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-session-b\",\"thread_source\":\"guardian_review\"}}}}\n{{{{broken_after_append"
+        )
+        .unwrap();
+    }
+    fs::write(
+        &codex_g,
+        "{\"timestamp\":\"2026-11-21T12:11:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session-b\",\"thread_source\":\"guardian_review\"}}\n",
+    )
+    .unwrap();
+
+    let jb1 = run_bg();
+    assert_eq!(jb1["files_errored"], 0);
+    assert_eq!(sessions_matching(&db, "session_b_protected_7777"), vec!["codex:codex-session-b"]);
+    assert_fts_integrity(&db);
+
+    // Case F (guardian shrink on file whose filename matches another session A must delete only its
+    // own previous session B, never session A) and Case G (appending a guardian session_meta with
+    // another session's payload.id + a valid message must keep routing turns to the file's own id).
+    let codex_day2 = base.join(".codex/sessions/2026/11/22");
+    fs::create_dir_all(&codex_day2).unwrap();
+    let file_a = codex_dir.join("rollout-2026-11-21T13-00-00-shared-fname-a.jsonl");
+    let file_b_same_fname = codex_day2.join("rollout-2026-11-22T13-00-00-shared-fname-a.jsonl");
+    fs::write(
+        &file_a,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T13:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"shared-fname-a\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-21T13:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"session_a_filename_owner_8881\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &file_b_same_fname,
+        concat!(
+            "{\"timestamp\":\"2026-11-22T13:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"distinct-meta-b\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-22T13:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"session_b_meta_owner_8882 extra length so shrink works cleanly\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let list_fg = base.join("files_fg.tsv");
+    fs::write(
+        &list_fg,
+        format!(
+            "codex\t.codex\t{}\ncodex\t.codex\t{}\n",
+            file_a.display(),
+            file_b_same_fname.display()
+        ),
+    )
+    .unwrap();
+    let run_fg = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_fg.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync fg failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let jfg0 = run_fg();
+    assert_eq!(jfg0["files_synced"], 2);
+    assert_eq!(sessions_matching(&db, "session_a_filename_owner_8881"), vec!["codex:shared-fname-a"]);
+    assert_eq!(sessions_matching(&db, "session_b_meta_owner_8882"), vec!["codex:distinct-meta-b"]);
+
+    // Shrink file_b_same_fname to a valid guardian record, and append a guardian meta with
+    // payload.id = "other-hijack-id" + a valid message to file_a.
+    fs::write(
+        &file_b_same_fname,
+        "{\"timestamp\":\"2026-11-22T13:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"distinct-meta-b\",\"thread_source\":\"guardian_review\"}}\n",
+    )
+    .unwrap();
+    {
+        let mut f = OpenOptions::new().append(true).open(&file_a).unwrap();
+        writeln!(
+            f,
+            "{{\"timestamp\":\"2026-11-21T13:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"other-hijack-id\",\"thread_source\":\"guardian_review\"}}}}\n{{\"timestamp\":\"2026-11-21T13:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"appended_stays_on_a_8883\"}}]}}}}"
+        )
+        .unwrap();
+    }
+
+    let jfg1 = run_fg();
+    assert_eq!(jfg1["files_errored"], 0);
+    assert_eq!(sessions_matching(&db, "session_a_filename_owner_8881"), vec!["codex:shared-fname-a"]);
+    assert_eq!(sessions_matching(&db, "appended_stays_on_a_8883"), vec!["codex:shared-fname-a"]);
+    assert!(sessions_matching(&db, "session_b_meta_owner_8882").is_empty());
+    assert_fts_integrity(&db);
+}
+
+#[test]
+fn test_skipped_empty_and_partial_tail_shrink_invariants() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+    let db = base.join("redesign.sqlite");
+
+    let d1 = base.join(".codex/sessions/2026/11/21");
+    let d2 = base.join(".codex/sessions/2026/11/22");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+
+    // 1. Active session B + separate larger skipped guardian file G
+    let file_b = d1.join("rollout-2026-11-21T10-00-00-sess-b.jsonl");
+    let file_g = d2.join("rollout-2026-11-22T10-00-00-sess-b.jsonl");
+    fs::write(
+        &file_b,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-b\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-21T10:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"sess_b_initial_9101 extra text to allow clean shrink\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &file_g,
+        format!(
+            "{{\"timestamp\":\"2026-11-22T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"sess-b\",\"thread_source\":\"guardian_review\"}}}}\n{{\"timestamp\":\"2026-11-22T10:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{}\"}}]}}}}\n",
+            "guardian padding ".repeat(40)
+        ),
+    )
+    .unwrap();
+
+    // 2. Active file with a trailing unterminated line (so byte_offset < file_size)
+    let agy_logs = base.join(".gemini/antigravity-cli/brain/agy-tail-1/.system_generated/logs");
+    fs::create_dir_all(&agy_logs).unwrap();
+    let agy_tail = agy_logs.join("transcript_full.jsonl");
+    fs::write(
+        &agy_tail,
+        format!(
+            "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T15:00:00Z\",\"content\":\"tail_original_9102\"}}\n{{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"{}",
+            "incomplete_tail ".repeat(30)
+        ),
+    )
+    .unwrap();
+
+    let list_path = base.join("files.tsv");
+    fs::write(
+        &list_path,
+        format!(
+            "codex\t.codex\t{}\ncodex\t.codex\t{}\nagy\tantigravity-cli\t{}\n",
+            file_b.display(),
+            file_g.display(),
+            agy_tail.display()
+        ),
+    )
+    .unwrap();
+
+    let run_sync = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_path.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let j0 = run_sync();
+    assert_eq!(j0["files_synced"], 2);
+    assert_eq!(j0["files_skipped_noise"], 1);
+    assert_eq!(sessions_matching(&db, "sess_b_initial_9101"), vec!["codex:sess-b"]);
+    assert_eq!(sessions_matching(&db, "tail_original_9102"), vec!["agy:agy-tail-1"]);
+
+    // R4 P0: Shrink skipped file_g to a non-guardian with payload.id = "sess-b", 2 turns + malformed line.
+    // Must be refused unconditionally so sess-b is NOT corrupted with a second turn.
+    fs::write(
+        &file_g,
+        concat!(
+            "{\"timestamp\":\"2026-11-22T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-b\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-22T10:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"poison_seq0_9103\"}]}}\n",
+            "{\"timestamp\":\"2026-11-22T10:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"poison_seq1_9104\"}]}}\n",
+            "{{{malformed_tail\n"
+        ),
+    )
+    .unwrap();
+
+    // Plan P0: Shrink agy_tail to a size between old byte_offset and old file_size, with malformed content.
+    let old_tail_wm = watermark_tuple(&db, &agy_tail);
+    assert!(old_tail_wm.2 < old_tail_wm.0, "expected byte_offset < file_size for unterminated tail");
+    let shrunk_mid = format!(
+        "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T16:00:00Z\",\"content\":\"mid_rewrite_9105 {}\"}}\n{{{{broken_after_mid\n",
+        "x".repeat(120)
+    );
+    fs::write(&agy_tail, &shrunk_mid).unwrap();
+    let new_tail_size = fs::metadata(&agy_tail).unwrap().len() as i64;
+    assert!(new_tail_size > old_tail_wm.2 && new_tail_size < old_tail_wm.0);
+
+    let j1 = run_sync();
+    assert_eq!(j1["files_errored"], 2, "both malformed skipped-file and mid-shrink rewrites must be refused");
+    assert_eq!(turn_count_for(&db, "codex:sess-b"), 1);
+    assert!(sessions_matching(&db, "poison_seq1_9104").is_empty());
+    assert_eq!(sessions_matching(&db, "tail_original_9102"), vec!["agy:agy-tail-1"]);
+    assert!(sessions_matching(&db, "mid_rewrite_9105").is_empty());
+
+    // R4 P1: Restore file_g to a valid guardian (or 0-byte file), and cleanly shrink file_b to new content.
+    // Skipped/0-turn file_g must NOT block file_b from replacing codex:sess-b.
+    fs::write(&file_g, "").unwrap();
+    fs::write(
+        &file_b,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-b\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-21T10:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"sess_b_replaced_9106\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    // Also repair agy_tail cleanly
+    fs::write(
+        &agy_tail,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T17:00:00Z\",\"content\":\"tail_recovered_9107\"}\n",
+    )
+    .unwrap();
+
+    let j2 = run_sync();
+    assert_eq!(j2["files_errored"], 0);
+    assert!(sessions_matching(&db, "sess_b_initial_9101").is_empty(), "old turn must be replaced even with 0-turn/skipped co-named file");
+    assert_eq!(sessions_matching(&db, "sess_b_replaced_9106"), vec!["codex:sess-b"]);
+    assert_eq!(sessions_matching(&db, "tail_recovered_9107"), vec!["agy:agy-tail-1"]);
+    assert!(sessions_matching(&db, "tail_original_9102").is_empty());
+    assert_fts_integrity(&db);
+
+    // R5 P0 #1: Skipped guardian file G rewritten shorter as VALID non-guardian targeting existing
+    // active session B must be refused (never merge G's turns into B).
+    fs::write(
+        &file_g,
+        concat!(
+            "{\"timestamp\":\"2026-11-22T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"sess-b\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-22T10:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hijack_seq0_9201\"}]}}\n",
+            "{\"timestamp\":\"2026-11-22T10:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hijack_seq1_9202\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let j3 = run_sync();
+    assert_eq!(j3["files_errored"], 1, "valid replacement targeting another active session must be refused");
+    assert_eq!(turn_count_for(&db, "codex:sess-b"), 1);
+    assert!(sessions_matching(&db, "hijack_seq1_9202").is_empty());
+
+    // R5 P1 #3: Prune clears needs_full_replace = 0 so a pruned refused noise session is not resurrected.
+    let claude_dir = base.join(".claude/projects/-Users-test-prune");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let noise_file = claude_dir.join("sess-noise-9203.jsonl");
+    fs::write(
+        &noise_file,
+        format!(
+            "{{\"type\":\"user\",\"sessionId\":\"sess-noise-9203\",\"cwd\":\"/Users/test/prune\",\"timestamp\":\"2026-11-20T10:00:00Z\",\"message\":{{\"content\":\"normal_then_pruned_9203 {}\"}}}}\n",
+            "pad ".repeat(40)
+        ),
+    )
+    .unwrap();
+    let list_noise = base.join("files_noise.tsv");
+    fs::write(&list_noise, format!("claude\t.claude\t{}\n", noise_file.display())).unwrap();
+    let sync_noise = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_noise.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(sync_noise()["files_synced"], 1);
+    // Shrink malformed -> sets needs_full_replace = 1
+    fs::write(&noise_file, "{{{broken\n").unwrap();
+    assert_eq!(sync_noise()["files_errored"], 1);
+    // Mark preview as noise in sessions so prune prunes it, and repair file to larger valid content
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE sessions SET preview = 'Warmup' WHERE session_id = 'claude:sess-noise-9203'",
+            [],
+        )
+        .unwrap();
+    }
+    fs::write(
+        &noise_file,
+        format!(
+            "{{\"type\":\"user\",\"sessionId\":\"sess-noise-9203\",\"cwd\":\"/Users/test/prune\",\"timestamp\":\"2026-11-20T10:00:00Z\",\"message\":{{\"content\":\"resurrected_should_stay_skipped_9204 {}\"}}}}\n",
+            "pad ".repeat(80)
+        ),
+    )
+    .unwrap();
+    let prune_out = Command::new(bin())
+        .args(["prune", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(prune_out.status.success());
+    let j_after_prune = sync_noise();
+    assert_eq!(j_after_prune["files_skipped_noise"], 1);
+    assert!(sessions_matching(&db, "resurrected_should_stay_skipped_9204").is_empty());
+
+    // R5 P1 #4: Appending a session_meta with a different payload.id and cwd to a project-less
+    // Codex session must keep resume_cmd pointing at the original session id.
+    let codex_nocwd = d1.join("rollout-2026-11-21T14-00-00-orig-id-9205.jsonl");
+    fs::write(
+        &codex_nocwd,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T14:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"orig-id-9205\"}}\n",
+            "{\"timestamp\":\"2026-11-21T14:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"orig_nocwd_9205\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let list_nocwd = base.join("files_nocwd.tsv");
+    fs::write(&list_nocwd, format!("codex\t.codex\t{}\n", codex_nocwd.display())).unwrap();
+    let sync_nocwd = || -> Value {
+        let out = Command::new(bin())
+            .args(["sync", "--db", db.to_str().unwrap(), "--file-list", list_nocwd.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(sync_nocwd()["files_synced"], 1);
+    {
+        let mut f = OpenOptions::new().append(true).open(&codex_nocwd).unwrap();
+        writeln!(
+            f,
+            "{{\"timestamp\":\"2026-11-21T14:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"wrong-appended-id\",\"cwd\":\"/Users/test/codexapp\"}}}}\n{{\"timestamp\":\"2026-11-21T14:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"appended_with_cwd_9205\"}}]}}}}"
+        )
+        .unwrap();
+    }
+    assert_eq!(sync_nocwd()["files_synced"], 1);
+    let resume_after: String = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT resume_cmd FROM sessions WHERE session_id = 'codex:orig-id-9205'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resume_after, "cd '/Users/test/codexapp' && codex resume 'orig-id-9205'");
+    assert_fts_integrity(&db);
+
+    // R6 P1: Prune must succeed on a pre-migration DB lacking sync_watermarks.needs_full_replace.
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE sync_watermarks RENAME TO sync_watermarks_new;
+             CREATE TABLE sync_watermarks (
+                 source_path TEXT PRIMARY KEY,
+                 harness TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 file_size INTEGER NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 byte_offset INTEGER NOT NULL,
+                 last_seq INTEGER NOT NULL,
+                 skipped INTEGER NOT NULL DEFAULT 0,
+                 skip_reason TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO sync_watermarks
+             SELECT source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason
+             FROM sync_watermarks_new;
+             DROP TABLE sync_watermarks_new;
+             UPDATE sessions SET preview = 'Adversarial review' WHERE session_id = 'codex:orig-id-9205';",
+        )
+        .unwrap();
+    }
+    let prune_legacy = Command::new(bin())
+        .args(["prune", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        prune_legacy.status.success(),
+        "prune failed on pre-migration DB: {}",
+        String::from_utf8_lossy(&prune_legacy.stderr)
+    );
+    let prune_j: Value = serde_json::from_slice(&prune_legacy.stdout).unwrap();
+    assert_eq!(prune_j["sessions_pruned"], 1);
+    assert_fts_integrity(&db);
+}

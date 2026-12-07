@@ -12,8 +12,9 @@ use crate::claude_config_dirs;
 use super::db::{delete_session_turns, open_write};
 use super::parsers::{
     AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, agy_session_id,
-    classify_skip_reason, load_agy_summaries, load_claude_index_meta, mtime_to_ns, parse_agy_file,
-    parse_claude_file, parse_codex_file, parse_omp_file, valid_agy_conv_id,
+    build_session_resume_cmd, classify_skip_reason, load_agy_summaries, load_claude_index_meta,
+    mtime_to_ns, parse_agy_file, parse_claude_file, parse_codex_file, parse_omp_file,
+    valid_agy_conv_id,
 };
 use super::{FtsMode, Harness, SyncArgs, default_db_path};
 
@@ -36,6 +37,7 @@ struct Watermark {
     last_seq: i64,
     skipped: bool,
     skip_reason: String,
+    needs_full_replace: bool,
 }
 
 #[derive(Serialize)]
@@ -418,7 +420,7 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
     let mut map = HashMap::new();
     let mut stmt = conn
         .prepare(
-            "SELECT source_path, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason
+            "SELECT source_path, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason, needs_full_replace
              FROM sync_watermarks",
         )
         .map_err(|e| format!("Failed to read sync_watermarks: {e}"))?;
@@ -434,6 +436,7 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
                     last_seq: r.get(5)?,
                     skipped: r.get::<_, i64>(6).unwrap_or(0) != 0,
                     skip_reason: r.get::<_, String>(7).unwrap_or_default(),
+                    needs_full_replace: r.get::<_, i64>(8).unwrap_or(0) != 0,
                 },
             ))
         })
@@ -444,20 +447,39 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
     Ok(map)
 }
 
+struct CommitOutcome {
+    turns_added: usize,
+    files_synced: usize,
+    files_skipped_noise: usize,
+    files_refused: usize,
+}
+
+struct PrevWatermark {
+    session_id: String,
+    skipped: bool,
+    last_seq: i64,
+}
+
 fn commit_chunk(
     conn: &mut Connection,
     patches: &[SessionPatch],
-    had_watermark: &HashSet<String>,
+    had_watermark: &HashMap<String, PrevWatermark>,
     authoritative_parent: &HashSet<String>,
     fts_mode: FtsMode,
-) -> Result<usize, String> {
+) -> Result<CommitOutcome, String> {
     let tx = conn
         .transaction()
         .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
     let mut turns_added = 0usize;
+    let mut files_synced = 0usize;
+    let mut files_skipped_noise = 0usize;
+    let mut files_refused = 0usize;
 
     {
+        let mut count_session_turns = tx
+            .prepare_cached("SELECT COUNT(*) FROM turns WHERE session_id = ?1")
+            .map_err(|e| e.to_string())?;
         let mut upsert_session = tx
             .prepare_cached(
                 "INSERT INTO sessions (
@@ -538,8 +560,8 @@ fn commit_chunk(
         let mut upsert_wm = tx
             .prepare_cached(
                 "INSERT INTO sync_watermarks (
-                    source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason, needs_full_replace
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
                  ON CONFLICT(source_path) DO UPDATE SET
                     session_id = excluded.session_id,
                     file_size = excluded.file_size,
@@ -547,15 +569,115 @@ fn commit_chunk(
                     byte_offset = excluded.byte_offset,
                     last_seq = excluded.last_seq,
                     skipped = excluded.skipped,
-                    skip_reason = excluded.skip_reason",
+                    skip_reason = excluded.skip_reason,
+                    needs_full_replace = 0",
             )
             .map_err(|e| e.to_string())?;
 
-        for p in patches {
-            // If this file previously had a watermark and is being full-replaced (file shrank/rewritten),
-            // cleanly remove its old FTS + turn rows first.
-            if p.full_replace && had_watermark.contains(&p.source_path) {
-                delete_session_turns(&tx, &p.session_id, fts_mode)?;
+        let mut mark_needs_full_replace = tx
+            .prepare_cached(
+                "UPDATE sync_watermarks SET needs_full_replace = 1 WHERE source_path = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut count_other_active_owners = tx
+            .prepare_cached(
+                "SELECT COUNT(*) FROM sync_watermarks
+                 WHERE session_id = ?1 AND source_path != ?2 AND skipped = 0 AND last_seq >= 0",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut delete_session_row = tx
+            .prepare_cached("DELETE FROM sessions WHERE session_id = ?1")
+            .map_err(|e| e.to_string())?;
+
+        // Process accepted departing full-replace patches before remaining ones so a co-owner
+        // leaving a shared session_id updates its watermark before the remaining owner checks
+        // active co-owner count.
+        let mut order: Vec<usize> = (0..patches.len()).collect();
+        order.sort_by_key(|&i| {
+            let p = &patches[i];
+            let departs = p.full_replace
+                && had_watermark.get(&p.source_path).is_some_and(|prev| {
+                    p.skip_reason.is_some()
+                        || p.session_id != prev.session_id
+                        || p.turns.is_empty()
+                });
+            if departs { 0u8 } else { 1u8 }
+        });
+
+        for idx in order {
+            let p = &patches[idx];
+            let mut target_session_id = p.session_id.as_str();
+            // On any full replace of a previously watermarked file:
+            // 1. Refuse unconditionally when any line failed validation (malformed_lines != 0),
+            //    regardless of turn counts or prior skipped state.
+            // 2. Refuse an unexpected 0-turn non-noise truncation of an active indexed session.
+            // 3. Refuse writing turns into a destination session_id actively owned by another
+            //    watermark (prevents merging unrelated turns into another session or committing
+            //    a co-owner rewrite without replacing its turns).
+            // 4. Only delete turns/session rows under the file's own previous active session_id
+            //    when no other active owner (skipped = 0 AND last_seq >= 0) remains.
+            if p.full_replace
+                && let Some(prev) = had_watermark.get(&p.source_path)
+            {
+                let has_malformed = p.malformed_lines != 0;
+                let prev_owned_turns = !prev.skipped && prev.last_seq >= 0;
+                let existing_turns: i64 = if prev_owned_turns {
+                    count_session_turns
+                        .query_row([&prev.session_id], |r| r.get(0))
+                        .map_err(|e| format!("count turns {}: {e}", prev.session_id))?
+                } else {
+                    0
+                };
+                let unexpected_empty = prev_owned_turns
+                    && existing_turns > 0
+                    && p.turns.is_empty()
+                    && p.skip_reason.is_none();
+                let dest_has_other_owner = p.skip_reason.is_none()
+                    && !p.turns.is_empty()
+                    && count_other_active_owners
+                        .query_row(params![&p.session_id, &p.source_path], |r| r.get::<_, i64>(0))
+                        .map_err(|e| format!("count dest active owners {}: {e}", p.session_id))?
+                        > 0;
+                if has_malformed || unexpected_empty || dest_has_other_owner {
+                    eprintln!(
+                        "WARN: refusing full replace of {}: parsed {} turns vs {} indexed (malformed_lines={}, dest_owned={}); preserving indexed turns and marking needs_full_replace",
+                        p.source_path,
+                        p.turns.len(),
+                        existing_turns,
+                        p.malformed_lines,
+                        dest_has_other_owner
+                    );
+                    mark_needs_full_replace
+                        .execute([&p.source_path])
+                        .map_err(|e| format!("mark needs_full_replace {}: {e}", p.source_path))?;
+                    files_refused += 1;
+                    continue;
+                }
+                if prev_owned_turns
+                    && count_other_active_owners
+                        .query_row(params![&prev.session_id, &p.source_path], |r| {
+                            r.get::<_, i64>(0)
+                        })
+                        .map_err(|e| {
+                            format!("count active watermark owners {}: {e}", prev.session_id)
+                        })?
+                        == 0
+                {
+                    delete_session_turns(&tx, &prev.session_id, fts_mode)?;
+                    if p.skip_reason.is_some()
+                        || p.session_id != prev.session_id
+                        || p.turns.is_empty()
+                    {
+                        delete_session_row
+                            .execute([&prev.session_id])
+                            .map_err(|e| format!("delete session {}: {e}", prev.session_id))?;
+                    }
+                }
+                if p.skip_reason.is_some() {
+                    target_session_id = prev.session_id.as_str();
+                }
             }
 
             if !p.turns.is_empty() {
@@ -642,7 +764,7 @@ fn commit_chunk(
                 .execute(params![
                     p.source_path,
                     p.harness.as_str(),
-                    p.session_id,
+                    target_session_id,
                     p.file_size as i64,
                     p.mtime_ns,
                     p.new_byte_offset as i64,
@@ -651,12 +773,23 @@ fn commit_chunk(
                     skip_reason_str,
                 ])
                 .map_err(|e| format!("upsert watermark {}: {e}", p.source_path))?;
+
+            if p.skip_reason.is_some() {
+                files_skipped_noise += 1;
+            } else {
+                files_synced += 1;
+            }
         }
     }
 
     tx.commit()
         .map_err(|e| format!("Failed to commit transaction: {e}"))?;
-    Ok(turns_added)
+    Ok(CommitOutcome {
+        turns_added,
+        files_synced,
+        files_skipped_noise,
+        files_refused,
+    })
 }
 
 pub fn run_sync(args: SyncArgs) -> Result<(), String> {
@@ -820,7 +953,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
             let mtime_ns = mtime_to_ns(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
             let key = item.path.to_string_lossy();
             if let Some(wm) = watermarks.get(key.as_ref()) {
-                if wm.file_size == size && wm.mtime_ns == mtime_ns {
+                if !wm.needs_full_replace && wm.file_size == size && wm.mtime_ns == mtime_ns {
                     return None;
                 }
                 return Some((item, Some(wm)));
@@ -864,6 +997,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                 // keep it skipped without parsing appended turns.
                 if let Some(w) = wm
                     && w.skipped
+                    && !w.needs_full_replace
                     && let Ok(meta) = fs::metadata(&item.path)
                     && meta.len() >= w.file_size
                 {
@@ -906,13 +1040,21 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         file_size: meta.len(),
                         mtime_ns,
                         full_replace: false,
+                        malformed_lines: 0,
                         skip_reason: Some(reason),
                     });
                 }
 
                 let (offset, next_seq) = wm
-                    .map(|w| (w.byte_offset, w.last_seq + 1))
+                    .map(|w| {
+                        if w.needs_full_replace || w.skipped {
+                            (0, 0)
+                        } else {
+                            (w.byte_offset, w.last_seq + 1)
+                        }
+                    })
                     .unwrap_or((0, 0));
+                let prev_file_size = wm.map(|w| w.file_size);
                 let mut patch = match item.harness {
                     Harness::Claude => parse_claude_file(
                         &item.path,
@@ -922,6 +1064,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         next_seq,
                         args.tool_result_cap,
                         &claude_index_meta,
+                        prev_file_size,
                     ),
                     Harness::Codex => parse_codex_file(
                         &item.path,
@@ -929,6 +1072,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         offset,
                         next_seq,
                         args.tool_result_cap,
+                        prev_file_size,
                     ),
                     Harness::Agy => parse_agy_file(
                         &item.path,
@@ -938,6 +1082,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         next_seq,
                         args.tool_result_cap,
                         agy_summaries.get(&item.config_dir).unwrap_or(&no_agy_summaries),
+                        prev_file_size,
                     ),
                     Harness::Omp => parse_omp_file(
                         &item.path,
@@ -945,13 +1090,27 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         offset,
                         next_seq,
                         args.tool_result_cap,
+                        prev_file_size,
                     ),
                 }?;
 
-                if item.harness == Harness::Agy {
-                    if let Some(w) = wm {
-                        patch.session_id.clone_from(&w.session_id);
+                if let Some(w) = wm
+                    && (item.harness == Harness::Agy || !patch.full_replace)
+                    && patch.session_id != w.session_id
+                {
+                    patch.session_id.clone_from(&w.session_id);
+                    if let Some(ref existing_resume) = patch.resume_cmd {
+                        let rebuilt = build_session_resume_cmd(
+                            patch.harness,
+                            &patch.session_id,
+                            &patch.profile,
+                            patch.project_path.as_deref().unwrap_or("unknown"),
+                            existing_resume,
+                        );
+                        patch.resume_cmd = (!rebuilt.is_empty()).then_some(rebuilt);
                     }
+                }
+                if item.harness == Harness::Agy {
                     if let Some(parent_conv_id) = agy_summaries
                         .get(&item.config_dir)
                         .and_then(|m| m.get(&item.native_hint))
@@ -966,31 +1125,40 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         ));
                     }
                 }
-                if patch.full_replace && patch.skip_reason.is_none() {
-                    if let Some(reason) = classify_skip_reason(
+                if patch.full_replace
+                    && patch.skip_reason.is_none()
+                    && patch.malformed_lines == 0
+                    && let Some(reason) = classify_skip_reason(
                         patch.harness,
                         patch.project_path.as_deref(),
                         patch.preview.as_deref(),
-                    ) {
-                        patch.turns.clear();
-                        patch.new_byte_offset = patch.file_size;
-                        patch.last_seq = -1;
-                        patch.skip_reason = Some(reason);
-                    }
+                    )
+                {
+                    patch.turns.clear();
+                    patch.new_byte_offset = patch.file_size;
+                    patch.last_seq = -1;
+                    patch.skip_reason = Some(reason);
                 }
                 Ok(patch)
             })
             .collect();
 
         let mut ok_patches = Vec::with_capacity(parsed.len());
-        let mut had_wm = HashSet::new();
+        let mut had_wm: HashMap<String, PrevWatermark> = HashMap::new();
         let mut authoritative_parent = HashSet::new();
         for (idx, res) in parsed.into_iter().enumerate() {
             match res {
                 Ok(p) => {
                     let (item, prev_wm) = chunk[idx];
-                    if prev_wm.is_some() {
-                        had_wm.insert(p.source_path.clone());
+                    if let Some(w) = prev_wm {
+                        had_wm.insert(
+                            p.source_path.clone(),
+                            PrevWatermark {
+                                session_id: w.session_id.clone(),
+                                skipped: w.skipped,
+                                last_seq: w.last_seq,
+                            },
+                        );
                     }
                     let has_parent_meta = match item.harness {
                         Harness::Claude => true,
@@ -1002,11 +1170,6 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                     if has_parent_meta {
                         authoritative_parent.insert(p.source_path.clone());
                     }
-                    if p.skip_reason.is_some() {
-                        files_skipped_noise += 1;
-                    } else {
-                        files_synced += 1;
-                    }
                     ok_patches.push(p);
                 }
                 Err(e) => {
@@ -1017,13 +1180,17 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         }
 
         if !ok_patches.is_empty() {
-            turns_added += commit_chunk(
+            let outcome = commit_chunk(
                 &mut conn,
                 &ok_patches,
                 &had_wm,
                 &authoritative_parent,
                 args.fts_mode,
             )?;
+            turns_added += outcome.turns_added;
+            files_synced += outcome.files_synced;
+            files_skipped_noise += outcome.files_skipped_noise;
+            files_errored += outcome.files_refused;
         }
     }
 
@@ -1075,6 +1242,7 @@ mod tests {
             last_seq: 0,
             skipped: false,
             skip_reason: String::new(),
+            needs_full_replace: false,
         }
     }
 
