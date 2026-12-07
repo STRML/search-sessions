@@ -1382,10 +1382,10 @@ pub fn parse_codex_file(
 
 // ─── Agy (Antigravity) Parser ───────────────────────────────────────
 
-/// The launcher of an isolated agy profile (`.agy-sigint` or `agy-sigint` -> `agy-sigint`), or None for
-/// the default profile. Only `agy-[A-Za-z0-9_-]+` qualifies, since the name ends up in a shell command.
+/// The launcher of an isolated agy profile home (`.agy-sigint` -> `agy-sigint`), or None for the
+/// default profile. Only `.agy-[A-Za-z0-9_-]+` qualifies, since the name ends up in a shell command.
 pub fn agy_isolated_launcher(profile: &str) -> Option<&str> {
-    let name = profile.strip_prefix('.').unwrap_or(profile);
+    let name = profile.strip_prefix('.')?;
     let suffix = name.strip_prefix("agy-")?;
     let safe = !suffix.is_empty()
         && suffix
@@ -1394,14 +1394,14 @@ pub fn agy_isolated_launcher(profile: &str) -> Option<&str> {
     safe.then_some(name)
 }
 
-/// Default-profile sessions keep `agy:<id>`; isolated profiles get `agy:<name>:<id>` so the same
-/// conversation id in two profiles stays two sessions.
 /// Conversation ids are UUIDs; anything else (a `:` in particular) could collide with the
 /// `agy:<profile>:<id>` encoding, so such folders are not indexed.
 pub fn valid_agy_conv_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Default-profile sessions keep `agy:<id>`; isolated profiles get `agy:<name>:<id>` so the same
+/// conversation id in two profiles stays two sessions.
 pub fn agy_session_id(profile: &str, conv_id: &str) -> String {
     match agy_isolated_launcher(profile).and_then(|l| l.strip_prefix("agy-")) {
         Some(name) => format!("agy:{name}:{conv_id}"),

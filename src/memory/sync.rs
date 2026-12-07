@@ -11,10 +11,9 @@ use crate::claude_config_dirs;
 
 use super::db::{delete_session_turns, open_write};
 use super::parsers::{
-    valid_agy_conv_id,
-    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, agy_session_id, classify_skip_reason, load_agy_summaries,
-    load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file, parse_codex_file,
-    parse_omp_file,
+    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, classify_skip_reason,
+    load_agy_summaries, load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file,
+    parse_codex_file, parse_omp_file, valid_agy_conv_id,
 };
 use super::{FtsMode, Harness, SyncArgs, default_db_path};
 
@@ -48,7 +47,6 @@ struct SyncSummary {
     files_skipped_unchanged: usize,
     files_skipped_noise: usize,
     files_synced: usize,
-    files_rekeyed: usize,
     files_errored: usize,
     turns_added: usize,
     elapsed_ms: u128,
@@ -85,7 +83,8 @@ fn agy_base_dirs() -> Vec<(String, PathBuf)> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            (name.starts_with(".agy-") && agy_isolated_launcher(&name).is_some())
+            agy_isolated_launcher(&name)
+                .is_some()
                 .then(|| (name, e.path().join(".gemini").join("antigravity-cli")))
         })
         .collect();
@@ -278,7 +277,7 @@ fn agy_profile_for_base(base: &Path) -> String {
         .and_then(Path::file_name)
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if home_name.starts_with(".agy-") && agy_isolated_launcher(&home_name).is_some() {
+    if agy_isolated_launcher(&home_name).is_some() {
         return home_name;
     }
     "antigravity-cli".to_string()
@@ -389,13 +388,6 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
     Ok(map)
 }
 
-fn id_changed(item: &DiscoveredFile, wm: Option<&Watermark>) -> bool {
-    let Some(wm) = wm else {
-        return false;
-    };
-    item.harness == Harness::Agy && agy_session_id(&item.profile, &item.native_hint) != wm.session_id
-}
-
 fn commit_chunk(
     conn: &mut Connection,
     patches: &[SessionPatch],
@@ -405,105 +397,7 @@ fn commit_chunk(
     let tx = conn
         .transaction()
         .map_err(|e| format!("Failed to begin transaction: {e}"))?;
-    let turns_added = write_patches(&tx, patches, had_watermark, fts_mode)?;
-    tx.commit()
-        .map_err(|e| format!("Failed to commit transaction: {e}"))?;
-    Ok(turns_added)
-}
 
-fn classify_noise(patch: &mut SessionPatch) {
-    if !patch.full_replace || patch.skip_reason.is_some() {
-        return;
-    }
-    if let Some(reason) = classify_skip_reason(
-        patch.harness,
-        patch.project_path.as_deref(),
-        patch.preview.as_deref(),
-    ) {
-        patch.turns.clear();
-        patch.new_byte_offset = patch.file_size;
-        patch.last_seq = -1;
-        patch.skip_reason = Some(reason);
-    }
-}
-
-/// Move one agy transcript from the session id it was indexed under to the id it maps to now, in one
-/// transaction: write it in full under the new id, move its watermark, carry the old row's descriptive
-/// fields over when the new parse lacks them, and mark every other file still on the old id for a full
-/// re-read. The old id's rows go only once no live watermark references them, so a parse failure, or a
-/// file that still owns the old id, never loses indexed turns.
-fn rekey_file(
-    conn: &mut Connection,
-    item: &DiscoveredFile,
-    old_id: &str,
-    summaries: &HashMap<String, AgySummary>,
-    tool_result_cap: usize,
-    fts_mode: FtsMode,
-) -> Result<(), String> {
-    let mut patch = parse_agy_file(
-        &item.path,
-        &item.profile,
-        &item.native_hint,
-        0,
-        0,
-        tool_result_cap,
-        summaries,
-    )?;
-    classify_noise(&mut patch);
-    if !summaries.contains_key(&item.native_hint) {
-        return Err("no conversation summary for it yet; retrying next sync".to_string());
-    }
-    let own: HashSet<String> = std::iter::once(patch.source_path.clone()).collect();
-
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("Failed to begin transaction: {e}"))?;
-    let sharers: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM sync_watermarks WHERE session_id = ?1 AND skipped = 0 AND source_path != ?2",
-            params![old_id, patch.source_path],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("count sharers of {old_id}: {e}"))?;
-    let old_turns: i64 = tx
-        .query_row("SELECT COUNT(*) FROM turns WHERE session_id = ?1", [old_id], |r| r.get(0))
-        .map_err(|e| format!("count turns of {old_id}: {e}"))?;
-    let parsed = patch.turns.len() as i64;
-    let short = if sharers == 0 { parsed < old_turns } else { parsed == 0 };
-    if patch.skip_reason.is_none() && short {
-        return Err(format!(
-            "parsed {parsed} turns, {old_id} holds {old_turns}; keeping the old rows until the transcript reads in full"
-        ));
-    }
-    write_patches(&tx, std::slice::from_ref(&patch), &own, fts_mode)?;
-    tx.execute(
-        "UPDATE sync_watermarks SET mtime_ns = 0, byte_offset = 0, last_seq = -1
-         WHERE session_id = ?1 AND skipped = 0",
-        [old_id],
-    )
-    .map_err(|e| format!("reset sharers of {old_id}: {e}"))?;
-    let still_owned: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM sync_watermarks WHERE session_id = ?1 AND skipped = 0",
-            [old_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("count owners of {old_id}: {e}"))?;
-    if still_owned == 0 {
-        delete_session_turns(&tx, old_id, fts_mode)?;
-        tx.execute("DELETE FROM sessions WHERE session_id = ?1", [old_id])
-            .map_err(|e| format!("delete session {old_id}: {e}"))?;
-    }
-    tx.commit()
-        .map_err(|e| format!("Failed to commit transaction: {e}"))
-}
-
-fn write_patches(
-    tx: &rusqlite::Transaction<'_>,
-    patches: &[SessionPatch],
-    had_watermark: &HashSet<String>,
-    fts_mode: FtsMode,
-) -> Result<usize, String> {
     let mut turns_added = 0usize;
 
     {
@@ -515,7 +409,6 @@ fn write_patches(
                     preview, source_path, resume_cmd
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(session_id) DO UPDATE SET
-                    profile = excluded.profile,
                     project_path = CASE
                         WHEN sessions.project_path IN ('', 'unknown') AND excluded.project_path NOT IN ('', 'unknown')
                         THEN excluded.project_path
@@ -538,7 +431,6 @@ fn write_patches(
                         ELSE sessions.preview
                     END,
                     resume_cmd = CASE
-                        WHEN excluded.resume_cmd != '' AND excluded.profile != sessions.profile THEN excluded.resume_cmd
                         WHEN sessions.resume_cmd = '' AND excluded.resume_cmd != '' THEN excluded.resume_cmd
                         ELSE sessions.resume_cmd
                     END,
@@ -594,7 +486,7 @@ fn write_patches(
             // If this file previously had a watermark and is being full-replaced (file shrank/rewritten),
             // cleanly remove its old FTS + turn rows first.
             if p.full_replace && had_watermark.contains(&p.source_path) {
-                delete_session_turns(tx, &p.session_id, fts_mode)?;
+                delete_session_turns(&tx, &p.session_id, fts_mode)?;
             }
 
             if !p.turns.is_empty() {
@@ -687,6 +579,8 @@ fn write_patches(
         }
     }
 
+    tx.commit()
+        .map_err(|e| format!("Failed to commit transaction: {e}"))?;
     Ok(turns_added)
 }
 
@@ -819,7 +713,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
     let start = Instant::now();
     let db_path = args.db.unwrap_or_else(default_db_path);
     let mut conn = open_write(&db_path, args.fts_mode, args.tool_result_cap, args.rebuild)?;
-    let mut watermarks = load_watermarks(&conn)?;
+    let watermarks = load_watermarks(&conn)?;
 
     let harnesses: HashSet<Harness> = if args.harness.is_empty() {
         [Harness::Claude, Harness::Codex, Harness::Agy, Harness::Omp]
@@ -841,37 +735,9 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
 
     let files_discovered = discovered.len();
 
-    // Files indexed under a session id they no longer map to (isolated agy profiles namespace their ids)
-    // are re-keyed first, each in its own transaction; files that shared the old id are then dirty.
-    let renamed: Vec<&DiscoveredFile> = discovered
-        .iter()
-        .filter(|item| id_changed(item, watermarks.get(item.path.to_string_lossy().as_ref())))
-        .collect();
-    let mut files_rekeyed = 0usize;
-    let mut rekey_failed: HashSet<&Path> = HashSet::new();
-    if !renamed.is_empty() {
-        let mut rekey_summaries: HashMap<PathBuf, HashMap<String, AgySummary>> = HashMap::new();
-        for item in renamed {
-            let key = item.path.to_string_lossy().into_owned();
-            let old_id = watermarks[&key].session_id.clone();
-            let sums = rekey_summaries
-                .entry(item.config_dir.clone())
-                .or_insert_with(|| load_agy_summaries(&item.config_dir));
-            match rekey_file(&mut conn, item, &old_id, sums, args.tool_result_cap, args.fts_mode) {
-                Ok(()) => files_rekeyed += 1,
-                Err(e) => {
-                    eprintln!("WARN: re-key {key}: {e}");
-                    rekey_failed.insert(item.path.as_path());
-                }
-            }
-        }
-        watermarks = load_watermarks(&conn)?;
-    }
-
     // Filter out files whose (file_size, mtime_ns) match their recorded watermark
     let dirty: Vec<(&DiscoveredFile, Option<&Watermark>)> = discovered
         .par_iter()
-        .filter(|item| !rekey_failed.contains(item.path.as_path()))
         .filter_map(|item| {
             let meta = fs::metadata(&item.path).ok()?;
             let size = meta.len();
@@ -887,8 +753,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         })
         .collect();
 
-    let files_skipped_unchanged =
-        files_discovered.saturating_sub(dirty.len() + files_rekeyed + rekey_failed.len());
+    let files_skipped_unchanged = files_discovered - dirty.len();
 
     // Only load auxiliary metadata maps if there are dirty files for those harnesses
     let has_dirty_claude = dirty.iter().any(|(d, _)| d.harness == Harness::Claude);
@@ -911,7 +776,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
 
     let mut files_synced = 0usize;
     let mut files_skipped_noise = 0usize;
-    let mut files_errored = rekey_failed.len();
+    let mut files_errored = 0usize;
     let mut turns_added = 0usize;
 
     const CHUNK_SIZE: usize = 256;
@@ -1007,7 +872,21 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                     ),
                 }?;
 
-                classify_noise(&mut patch);
+                if let Some(w) = wm {
+                    patch.session_id.clone_from(&w.session_id);
+                }
+                if patch.full_replace && patch.skip_reason.is_none() {
+                    if let Some(reason) = classify_skip_reason(
+                        patch.harness,
+                        patch.project_path.as_deref(),
+                        patch.preview.as_deref(),
+                    ) {
+                        patch.turns.clear();
+                        patch.new_byte_offset = patch.file_size;
+                        patch.last_seq = -1;
+                        patch.skip_reason = Some(reason);
+                    }
+                }
                 Ok(patch)
             })
             .collect();
@@ -1065,7 +944,6 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         files_skipped_unchanged,
         files_skipped_noise,
         files_synced,
-        files_rekeyed,
         files_errored,
         turns_added,
         elapsed_ms,
