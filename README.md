@@ -7,7 +7,7 @@
 [![CI](https://github.com/STRML/search-sessions/actions/workflows/ci.yml/badge.svg)](https://github.com/STRML/search-sessions/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-search-sessions is a long-term memory for coding agents. It syncs every Claude Code, Codex, OMP, and agy session on your machine into one local SQLite database with an FTS5 full-text index, so you or your agent can find a past decision and read the exact turns around it.
+search-sessions is a long-term memory for coding agents. It syncs every Claude Code, Codex, OMP, and agy session on your machine into one local SQLite database with an FTS5 full-text index, so you or your agent can find a past decision and read the turns around it.
 
 It started as a fork of [sinzin91/search-sessions](https://github.com/sinzin91/search-sessions), a no-index search over Claude Code history. That mode still exists (see [Legacy search](#legacy-search-no-index)).
 
@@ -90,7 +90,7 @@ Session IDs are `<harness>:<native id>`. An isolated agy profile adds its name: 
 | `sync` | Incrementally index new and changed session files. `--harness` limits it, `--since-days N` limits discovery by file age, `--rebuild` starts the database over, `--json` prints a summary. |
 | `list` | List indexed sessions, newest first. Filters: `--harness`, `--project`, `--since`, `--until`, `--date`, `--include-subagents`. Pages with `--cursor` and `--limit` (default 50). |
 | `fts` | Full-text search over turns, ranked by BM25. Takes an FTS5 query (phrases, `AND`, `OR`, `NOT`, `prefix*`). Filters: `--harness`, `--project`, `--role`, `--session`, `--since`, `--until`, `--date`. Returns 15 hits by default, one per session; `--per-session 0` removes the cap. |
-| `read` | Print a verbatim window of turns from one session. `--from-seq`, `--to-seq`, `--role`, `--limit` (60 turns), `--max-chars` (32768). |
+| `read` | Print a window of turns from one session, as indexed (system reminders stripped, long tool content capped). `--from-seq`, `--to-seq`, `--role`, `--limit` (60 turns), `--max-chars` (32768). |
 | `sql` | Run one read-only `SELECT` or `WITH` query over the `sessions` and `turns` tables. `--limit` (100 rows), `--max-chars`. |
 | `stats` | Show session and turn counts by harness and role. `--detailed` scans content for exact sizes and truncation counts. |
 | `prune` | Remove boilerplate and noise that an older sync already indexed. `--dry-run` reports without changing anything. |
@@ -110,11 +110,11 @@ $ search-sessions sql "SELECT harness, profile, COUNT(*) AS sessions FROM sessio
 
 | Mode | Indexes | Ranking |
 |---|---|---|
-| `weighted` (default) | Three columns: `prose` (user and assistant turns), `tool` (tool calls and results), `thinking` | BM25 with column weights 10, 2, 1, so conversation outranks command output. Override with `fts --weights prose,tool,thinking`. Target one column with `prose:term`, `tool:term`, or `thinking:term`. |
+| `weighted` (default) | Three columns: `prose` (user and assistant turns), `tool` (tool calls and results), `thinking` | BM25 with column weights 10, 2, 1, so conversation outranks command output. Override with three numbers, `fts --weights 10,2,1`. Target one column with `prose:term`, `tool:term`, or `thinking:term`. |
 | `prose` | One column: user, assistant, and tool_use turns | Plain BM25 |
 | `flat` | One column: every non-system turn | Plain BM25 |
 
-An existing database keeps its mode. Switching modes means `sync --rebuild --fts-mode <mode>`; a plain `sync` with a different mode errors out. Tool results are cut at 16384 bytes per turn by default (`--tool-result-cap`, `0` for no cap).
+An existing database keeps its mode. Switching modes means `sync --rebuild --fts-mode <mode>`; a plain `sync` with a different mode errors out. Tool calls and results are cut at 16384 bytes per turn by default (`--tool-result-cap`, `0` for no cap). The cap applies when a file is indexed, so changing it takes `sync --rebuild --tool-result-cap <n>`.
 
 ## Auto-sync
 
@@ -130,7 +130,7 @@ Reads sync themselves, so an agent never has to remember to run `sync`. Before `
 
 The default database is `search-sessions/sessions.sqlite` in your platform cache directory: `~/Library/Caches` on macOS, `~/.cache` on Linux. `--db <path>` points any subcommand at another file.
 
-The index stores your session text as written, including code, file paths, and tool output. It is a plain SQLite file on your disk, so treat it like the transcripts it came from. Delete the file, or run `sync --rebuild`, to start clean.
+The index stores your session text, including code, file paths, and tool output. It is a plain SQLite file on your disk, so treat it like the transcripts it came from. Delete the file, or run `sync --rebuild`, to start clean.
 
 ## Using it from an agent
 
