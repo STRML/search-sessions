@@ -330,31 +330,52 @@ fn recall_output(
         .map(|term| quote_fts_term(term))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let mut pointers = rows_to_pointers(
+    let anchor_pointers = rows_to_pointers(
         search_hook_rows(conn, &anchor_query, current_id)?,
         current_key,
     );
+    let same_repo_anchors = anchor_pointers
+        .iter()
+        .filter(|pointer| pointer.repo_match)
+        .count();
+    let need_fallback = anchor_end < terms.len()
+        && (anchor_pointers.len() < RECALL_LIMIT
+            || (current_key.is_some() && same_repo_anchors < RECALL_LIMIT));
 
-    if pointers.len() < RECALL_LIMIT && anchor_end < terms.len() {
+    let mut pointers = if need_fallback {
         let fallback_query = terms[anchor_end..]
             .iter()
             .map(|term| quote_fts_term(term))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let seen: HashSet<_> = pointers
+        let seen: HashSet<_> = anchor_pointers
             .iter()
             .map(|pointer| pointer.session_id.clone())
             .collect();
-        let fallback = rows_to_pointers(
+        let fallback_pointers: Vec<_> = rows_to_pointers(
             search_hook_rows(conn, &fallback_query, current_id)?,
             current_key,
-        );
-        for pointer in fallback {
-            if !seen.contains(&pointer.session_id) {
-                pointers.push(pointer);
-            }
-        }
-    }
+        )
+        .into_iter()
+        .filter(|pointer| !seen.contains(&pointer.session_id))
+        .collect();
+
+        let (anchor_repo, anchor_other): (Vec<_>, Vec<_>) = anchor_pointers
+            .into_iter()
+            .partition(|pointer| pointer.repo_match);
+        let (fallback_repo, fallback_other): (Vec<_>, Vec<_>) = fallback_pointers
+            .into_iter()
+            .partition(|pointer| pointer.repo_match);
+
+        anchor_repo
+            .into_iter()
+            .chain(fallback_repo)
+            .chain(anchor_other)
+            .chain(fallback_other)
+            .collect()
+    } else {
+        anchor_pointers
+    };
 
     pointers.truncate(RECALL_LIMIT);
     Ok(nonempty(format_pointers(&pointers)))
@@ -489,10 +510,13 @@ fn recall_terms(conn: &Connection) -> Result<Vec<String>, String> {
     let mut terms = Vec::new();
     let mut postings = 0;
     for candidate in candidates {
-        postings += candidate.doc;
-        if postings > MAX_RECALL_POSTINGS || terms.len() >= MAX_RECALL_TERMS {
+        if terms.len() >= MAX_RECALL_TERMS {
             break;
         }
+        if postings + candidate.doc > MAX_RECALL_POSTINGS {
+            continue;
+        }
+        postings += candidate.doc;
         terms.push(candidate.raw);
     }
     Ok(terms)
@@ -966,7 +990,7 @@ fn token_end(input: &str, start: usize) -> usize {
 }
 
 fn looks_credential_like(value: &str) -> bool {
-    let trimmed = value.trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'']);
+    let trimmed = value.trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'', '`']);
     let len = trimmed.len();
     let has_digit = trimmed.bytes().any(|byte| byte.is_ascii_digit());
     let has_token_punct = trimmed
@@ -978,8 +1002,11 @@ fn looks_credential_like(value: &str) -> bool {
 }
 
 fn is_basic_auth_base64(value: &str) -> bool {
-    let trimmed = value.trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'']);
-    let bytes = trimmed.as_bytes();
+    let end = value
+        .bytes()
+        .position(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')))
+        .unwrap_or(value.len());
+    let bytes = &value.as_bytes()[..end];
     if bytes.len() < 4 || !bytes.len().is_multiple_of(4) {
         return false;
     }
@@ -1278,6 +1305,9 @@ mod tests {
             "Basic {short_basic}"
         )));
         assert!(!redact_secrets(&format!("Basic {short_basic}")).contains(&short_basic));
+        assert!(super::has_credential_marker(&format!(
+            "Check `Basic {short_basic}`"
+        )));
     }
 
     #[test]
