@@ -201,8 +201,10 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 #[inline]
-fn should_full_replace(start_offset: u64, file_size: u64) -> bool {
-    start_offset == 0 || start_offset > file_size
+fn should_full_replace(start_offset: u64, file_size: u64, prev_file_size: Option<u64>) -> bool {
+    start_offset == 0
+        || start_offset > file_size
+        || prev_file_size.is_some_and(|prev| file_size < prev)
 }
 
 fn parse_jsonl_line(
@@ -645,7 +647,7 @@ pub fn parse_claude_file(
     start_seq: i64,
     tool_result_cap: usize,
     index_meta: &HashMap<String, ClaudeIndexMeta>,
-    validate_all_lines: bool,
+    prev_file_size: Option<u64>,
 ) -> Result<SessionPatch, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let file_size = meta.len();
@@ -653,8 +655,8 @@ pub fn parse_claude_file(
     let mtime_ns = mtime_to_ns(mtime);
     let fallback_ts = mtime_to_iso(mtime);
 
-    let full_replace = should_full_replace(start_offset, file_size);
-    let strict = full_replace && validate_all_lines;
+    let full_replace = should_full_replace(start_offset, file_size, prev_file_size);
+    let strict = full_replace && prev_file_size.is_some();
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
     let mut malformed_lines = 0usize;
@@ -1083,7 +1085,7 @@ pub fn parse_codex_file(
     start_offset: u64,
     start_seq: i64,
     tool_result_cap: usize,
-    validate_all_lines: bool,
+    prev_file_size: Option<u64>,
 ) -> Result<SessionPatch, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let file_size = meta.len();
@@ -1091,8 +1093,8 @@ pub fn parse_codex_file(
     let mtime_ns = mtime_to_ns(mtime);
     let fallback_ts = mtime_to_iso(mtime);
 
-    let full_replace = should_full_replace(start_offset, file_size);
-    let strict = full_replace && validate_all_lines;
+    let full_replace = should_full_replace(start_offset, file_size, prev_file_size);
+    let strict = full_replace && prev_file_size.is_some();
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
     let mut malformed_lines = 0usize;
@@ -1101,6 +1103,7 @@ pub fn parse_codex_file(
     let mut project_path: Option<String> = None;
     let mut git_branch: Option<String> = None;
     let mut is_subagent = false;
+    let mut seen_session_meta = false;
     let mut guardian_skip = false;
     let mut started_at: Option<String> = None;
     let mut updated_at: Option<String> = None;
@@ -1169,10 +1172,10 @@ pub fn parse_codex_file(
                         .and_then(|v| v.as_str())
                         .is_some_and(|s| s == "guardian");
                 if is_guardian {
-                    if !full_replace {
+                    if !full_replace || seen_session_meta || !turns.is_empty() {
                         continue;
                     }
-                    if validate_all_lines {
+                    if strict {
                         // In strict resync mode, keep reading to validate the rest of the file before
                         // allowing a skip classification to replace an existing session.
                         guardian_skip = true;
@@ -1186,6 +1189,7 @@ pub fn parse_codex_file(
                         malformed_lines,
                     ));
                 }
+                seen_session_meta = true;
                 if p.get("source").and_then(|s| s.get("subagent")).is_some()
                     || p.get("thread_source")
                         .and_then(|v| v.as_str())
@@ -1230,6 +1234,7 @@ pub fn parse_codex_file(
 
         // Legacy Codex line 0 without "type": "session_meta"
         if is_first && rec_type.is_empty() && record.get("id").is_some() {
+            seen_session_meta = true;
             if let Some(id) = record.get("id").and_then(|v| v.as_str())
                 && !id.is_empty()
             {
@@ -1583,7 +1588,7 @@ pub fn parse_agy_file(
     start_seq: i64,
     tool_result_cap: usize,
     summaries: &HashMap<String, AgySummary>,
-    validate_all_lines: bool,
+    prev_file_size: Option<u64>,
 ) -> Result<SessionPatch, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let file_size = meta.len();
@@ -1591,8 +1596,8 @@ pub fn parse_agy_file(
     let mtime_ns = mtime_to_ns(mtime);
     let fallback_ts = mtime_to_iso(mtime);
 
-    let full_replace = should_full_replace(start_offset, file_size);
-    let strict = full_replace && validate_all_lines;
+    let full_replace = should_full_replace(start_offset, file_size, prev_file_size);
+    let strict = full_replace && prev_file_size.is_some();
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
     let mut malformed_lines = 0usize;
@@ -1898,7 +1903,7 @@ pub fn parse_omp_file(
     start_offset: u64,
     start_seq: i64,
     tool_result_cap: usize,
-    validate_all_lines: bool,
+    prev_file_size: Option<u64>,
 ) -> Result<SessionPatch, String> {
     let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let file_size = meta.len();
@@ -1906,8 +1911,8 @@ pub fn parse_omp_file(
     let mtime_ns = mtime_to_ns(mtime);
     let fallback_ts = mtime_to_iso(mtime);
 
-    let full_replace = should_full_replace(start_offset, file_size);
-    let strict = full_replace && validate_all_lines;
+    let full_replace = should_full_replace(start_offset, file_size, prev_file_size);
+    let strict = full_replace && prev_file_size.is_some();
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
     let mut malformed_lines = 0usize;
