@@ -22,7 +22,7 @@ If you're an LLM/agent reading this:
 
 ```bash
 # Clone the repo
-git clone https://github.com/sinzin91/search-sessions
+git clone https://github.com/STRML/search-sessions
 cd search-sessions
 
 # Build
