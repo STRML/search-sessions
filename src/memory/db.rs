@@ -98,12 +98,11 @@ fn ensure_watermark_columns(conn: &Connection) -> Result<(), String> {
             "ALTER TABLE sync_watermarks ADD COLUMN needs_full_replace INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
-        if !existing.contains(col) {
-            if let Err(e) = conn.execute(ddl, []) {
-                if !e.to_string().contains("duplicate column name") {
-                    return Err(format!("Failed to add sync_watermarks.{col}: {e}"));
-                }
-            }
+        if !existing.contains(col)
+            && let Err(e) = conn.execute(ddl, [])
+            && !e.to_string().contains("duplicate column name")
+        {
+            return Err(format!("Failed to add sync_watermarks.{col}: {e}"));
         }
     }
     Ok(())
@@ -277,7 +276,9 @@ fn migrate_resume_cmds_if_needed(conn: &Connection) -> Result<(), String> {
         }
         let rows: Vec<(String, String, String, String, String)> = {
             let mut stmt = conn
-                .prepare("SELECT session_id, harness, profile, project_path, resume_cmd FROM sessions")
+                .prepare(
+                    "SELECT session_id, harness, profile, project_path, resume_cmd FROM sessions",
+                )
                 .map_err(|e| format!("Failed to scan sessions for resume_cmd migration: {e}"))?;
             let mapped = stmt
                 .query_map([], |r| {
@@ -683,10 +684,7 @@ pub fn normalize_fts_query(raw: &str) -> String {
                 continue;
             }
         } else if tok.contains('-') && !tok.starts_with('-') && !tok.ends_with('-') {
-            let (core, star) = tok
-                .strip_suffix('*')
-                .map(|c| (c, "*"))
-                .unwrap_or((tok, ""));
+            let (core, star) = tok.strip_suffix('*').map(|c| (c, "*")).unwrap_or((tok, ""));
             out.push('"');
             out.push_str(core);
             out.push('"');
@@ -817,7 +815,7 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
         args.per_session
     };
     let fetch_limit = if per_session_cap > 0 {
-        ((args.limit * 10).max(100)).min(1000) as i64
+        (args.limit * 10).clamp(100, 1000) as i64
     } else {
         (args.limit + 1) as i64
     };
@@ -892,10 +890,8 @@ pub fn run_fts(args: FtsArgs) -> Result<(), String> {
         })
         .map_err(|e| format!("FTS5 execution error: {e}"))?;
 
-    let apply_tool_cutoff = !args.all
-        && args.role.is_none()
-        && !explicit_non_prose
-        && fts_mode == FtsMode::Weighted;
+    let apply_tool_cutoff =
+        !args.all && args.role.is_none() && !explicit_non_prose && fts_mode == FtsMode::Weighted;
     let mut best_prose_score: Option<f64> = None;
 
     let mut hits = Vec::new();
@@ -1161,14 +1157,7 @@ pub fn run_read(args: ReadArgs) -> Result<(), String> {
         });
     }
 
-    let resume_cmd = safe_resume_cmd(
-        meta.12,
-        meta.11,
-        &meta.0,
-        &session_id,
-        &meta.1,
-        &meta.2,
-    );
+    let resume_cmd = safe_resume_cmd(meta.12, meta.11, &meta.0, &session_id, &meta.1, &meta.2);
     let resp = ReadResponse {
         session_id,
         harness: meta.0,
@@ -1240,9 +1229,15 @@ fn strip_leading_sql_comments(sql: &str) -> &str {
     let mut s = sql.trim_start();
     loop {
         if let Some(rest) = s.strip_prefix("--") {
-            s = rest.split_once('\n').map_or("", |(_, after)| after).trim_start();
+            s = rest
+                .split_once('\n')
+                .map_or("", |(_, after)| after)
+                .trim_start();
         } else if let Some(rest) = s.strip_prefix("/*") {
-            s = rest.split_once("*/").map_or("", |(_, after)| after).trim_start();
+            s = rest
+                .split_once("*/")
+                .map_or("", |(_, after)| after)
+                .trim_start();
         } else {
             break;
         }
@@ -1292,9 +1287,7 @@ fn sqlite_val_to_json(v: ValueRef<'_>) -> serde_json::Value {
         ValueRef::Text(bytes) => {
             serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
         }
-        ValueRef::Blob(bytes) => {
-            serde_json::Value::String(format!("<blob {} bytes>", bytes.len()))
-        }
+        ValueRef::Blob(bytes) => serde_json::Value::String(format!("<blob {} bytes>", bytes.len())),
     }
 }
 
@@ -1314,7 +1307,9 @@ pub fn run_sql(args: SqlArgs) -> Result<(), String> {
     let mut approx_chars = 0usize;
     let mut truncated = false;
 
-    let mut rows = stmt.query([]).map_err(|e| format!("SQL query error: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("SQL query error: {e}"))?;
     while let Some(row) = rows.next().map_err(|e| format!("SQL step error: {e}"))? {
         if rows_out.len() >= args.limit {
             more_rows = true;
@@ -1586,7 +1581,11 @@ pub fn run_prune(args: PruneArgs) -> Result<(), String> {
             if let Some(h) = Harness::from_str_opt(&harness_str)
                 && let Some(reason) = classify_skip_reason(
                     h,
-                    if proj.is_empty() { None } else { Some(proj.as_str()) },
+                    if proj.is_empty() {
+                        None
+                    } else {
+                        Some(proj.as_str())
+                    },
                     if preview.is_empty() {
                         None
                     } else {
@@ -1718,8 +1717,11 @@ pub fn run_prune(args: PruneArgs) -> Result<(), String> {
             }
         }
 
-        tx.execute("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')", [])
-            .map_err(|e| format!("FTS5 integrity check failed after prune (rolled back): {e}"))?;
+        tx.execute(
+            "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+            [],
+        )
+        .map_err(|e| format!("FTS5 integrity check failed after prune (rolled back): {e}"))?;
 
         tx.commit()
             .map_err(|e| format!("Failed to commit prune transaction: {e}"))?;
@@ -1743,7 +1745,11 @@ pub fn run_prune(args: PruneArgs) -> Result<(), String> {
             serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
         );
     } else {
-        let verb = if resp.dry_run { "Would prune" } else { "Pruned" };
+        let verb = if resp.dry_run {
+            "Would prune"
+        } else {
+            "Pruned"
+        };
         println!(
             "{verb} {} noise sessions ({} turns), {} user plumbing turns, {} assistant noop turns in {:.2}s ({})",
             resp.sessions_pruned,

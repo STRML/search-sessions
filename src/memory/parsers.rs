@@ -127,10 +127,7 @@ fn parse_agy_workspace_uri(raw: &str) -> String {
     } else {
         trimmed.to_string()
     };
-    first
-        .strip_prefix("file://")
-        .unwrap_or(&first)
-        .to_string()
+    first.strip_prefix("file://").unwrap_or(&first).to_string()
 }
 
 pub fn load_claude_index_meta(config_dirs: &[PathBuf]) -> HashMap<String, ClaudeIndexMeta> {
@@ -355,8 +352,7 @@ pub fn is_noop_assistant_turn(text: &str) -> bool {
     }
     matches!(
         t,
-        "."
-            | "ok"
+        "." | "ok"
             | "OK"
             | "Ok"
             | "NO_REPLY"
@@ -496,15 +492,10 @@ pub fn classify_skip_reason(
             {
                 return Some("claude:ui_plumbing");
             }
-            if prev == "Reply PONG"
-                || prev.starts_with("Reply PONG")
-                || prev == "Warmup"
-            {
+            if prev == "Reply PONG" || prev.starts_with("Reply PONG") || prev == "Warmup" {
                 return Some("claude:probe");
             }
-            if prev.starts_with("Run sync-krisp")
-                || prev.contains("name: daily-briefing")
-            {
+            if prev.starts_with("Run sync-krisp") || prev.contains("name: daily-briefing") {
                 return Some("claude:cron");
             }
             if prev.starts_with("Review this change for security vulnerabilities")
@@ -1003,8 +994,20 @@ pub fn parse_claude_file(
         project_path: final_proj,
         git_branch,
         title,
-        started_at: started_at.or_else(|| if full_replace { Some(fallback_ts.clone()) } else { None }),
-        updated_at: updated_at.or_else(|| if full_replace { Some(fallback_ts) } else { None }),
+        started_at: started_at.or_else(|| {
+            if full_replace {
+                Some(fallback_ts.clone())
+            } else {
+                None
+            }
+        }),
+        updated_at: updated_at.or({
+            if full_replace {
+                Some(fallback_ts)
+            } else {
+                None
+            }
+        }),
         is_subagent,
         parent_session_id,
         preview,
@@ -1038,10 +1041,10 @@ fn codex_session_id_from_filename(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
     // rollout-2026-12-03T15-55-33-<uuid> -> extract trailing UUID if present
-    if let Some(rest) = stem.strip_prefix("rollout-") {
-        if rest.len() > 20 {
-            return rest[20..].to_string();
-        }
+    if let Some(rest) = stem.strip_prefix("rollout-")
+        && rest.len() > 20
+    {
+        return rest[20..].to_string();
     }
     stem.to_string()
 }
@@ -1428,13 +1431,7 @@ pub fn parse_codex_file(
     }
 
     if guardian_skip && malformed_lines == 0 {
-        return Ok(codex_guardian_patch(
-            path,
-            profile,
-            file_size,
-            mtime_ns,
-            0,
-        ));
+        return Ok(codex_guardian_patch(path, profile, file_size, mtime_ns, 0));
     }
 
     let quoted_id = shell_quote(&native_id);
@@ -1467,8 +1464,20 @@ pub fn parse_codex_file(
         }),
         git_branch,
         title: None,
-        started_at: started_at.or_else(|| if full_replace { Some(fallback_ts.clone()) } else { None }),
-        updated_at: updated_at.or_else(|| if full_replace { Some(fallback_ts) } else { None }),
+        started_at: started_at.or_else(|| {
+            if full_replace {
+                Some(fallback_ts.clone())
+            } else {
+                None
+            }
+        }),
+        updated_at: updated_at.or({
+            if full_replace {
+                Some(fallback_ts)
+            } else {
+                None
+            }
+        }),
         is_subagent,
         parent_session_id: None,
         preview,
@@ -1502,7 +1511,10 @@ pub fn agy_isolated_launcher(profile: &str) -> Option<&str> {
 /// Conversation ids are UUIDs; anything else (a `:` in particular) could collide with the
 /// `agy:<profile>:<id>` encoding, so such folders are not indexed.
 pub fn valid_agy_conv_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Default-profile sessions keep `agy:<id>`; isolated profiles get `agy:<name>:<id>` so the same
@@ -1684,10 +1696,7 @@ pub fn parse_agy_file(
 
         match rec_type {
             "USER_INPUT" => {
-                let txt = record
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let txt = record.get("content").and_then(|v| v.as_str()).unwrap_or("");
                 let clean = strip_agy_envelope(&sanitize_text(txt));
                 if !clean.trim().is_empty() && !is_harness_plumbing_user_turn(&clean) {
                     if started_at.is_none() {
@@ -1752,10 +1761,7 @@ pub fn parse_agy_file(
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown")
                             .to_string();
-                        let args_str = call
-                            .get("args")
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
+                        let args_str = call.get("args").map(|v| v.to_string()).unwrap_or_default();
                         let (capped, truncated) =
                             cap_content(format!("{name}: {args_str}"), tool_result_cap);
                         if started_at.is_none() {
@@ -1775,10 +1781,7 @@ pub fn parse_agy_file(
                 }
             }
             "GENERIC" => {
-                let txt = record
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let txt = record.get("content").and_then(|v| v.as_str()).unwrap_or("");
                 if !txt.trim().is_empty() {
                     let (capped, truncated) = cap_content(txt.to_string(), tool_result_cap);
                     if started_at.is_none() {
@@ -1797,10 +1800,7 @@ pub fn parse_agy_file(
                 }
             }
             "ERROR_MESSAGE" => {
-                let txt = record
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let txt = record.get("content").and_then(|v| v.as_str()).unwrap_or("");
                 let clean = sanitize_text(txt);
                 if !clean.trim().is_empty() {
                     if started_at.is_none() {
@@ -2022,7 +2022,10 @@ pub fn parse_omp_file(
                 };
                 match role {
                     "user" => {
-                        let content = msg.get("content").map(extract_claude_tool_result_text).unwrap_or_default();
+                        let content = msg
+                            .get("content")
+                            .map(extract_claude_tool_result_text)
+                            .unwrap_or_default();
                         let clean = strip_system_reminders(&sanitize_text(&content));
                         if !clean.trim().is_empty() && !is_harness_plumbing_user_turn(&clean) {
                             if started_at.is_none() {
@@ -2068,34 +2071,39 @@ pub fn parse_omp_file(
                             }
                             Value::Array(arr) => {
                                 let mut text_buf = Vec::new();
-                                let flush = |text_buf: &mut Vec<String>,
-                                             turns: &mut Vec<ParsedTurn>,
-                                             next_seq: &mut i64| {
-                                    if text_buf.is_empty() {
-                                        return;
-                                    }
-                                    let joined = sanitize_text(&text_buf.join("\n"));
-                                    text_buf.clear();
-                                    if joined.trim().is_empty() || is_noop_assistant_turn(&joined) {
-                                        return;
-                                    }
-                                    turns.push(ParsedTurn {
-                                        seq: *next_seq,
-                                        timestamp: ts.clone(),
-                                        role: "assistant".to_string(),
-                                        tool_name: None,
-                                        content: joined,
-                                        truncated: false,
-                                    });
-                                    *next_seq += 1;
-                                };
+                                let flush =
+                                    |text_buf: &mut Vec<String>,
+                                     turns: &mut Vec<ParsedTurn>,
+                                     next_seq: &mut i64| {
+                                        if text_buf.is_empty() {
+                                            return;
+                                        }
+                                        let joined = sanitize_text(&text_buf.join("\n"));
+                                        text_buf.clear();
+                                        if joined.trim().is_empty()
+                                            || is_noop_assistant_turn(&joined)
+                                        {
+                                            return;
+                                        }
+                                        turns.push(ParsedTurn {
+                                            seq: *next_seq,
+                                            timestamp: ts.clone(),
+                                            role: "assistant".to_string(),
+                                            tool_name: None,
+                                            content: joined,
+                                            truncated: false,
+                                        });
+                                        *next_seq += 1;
+                                    };
                                 for block in arr {
-                                    let Some(bt) = block.get("type").and_then(|v| v.as_str()) else {
+                                    let Some(bt) = block.get("type").and_then(|v| v.as_str())
+                                    else {
                                         continue;
                                     };
                                     match bt {
                                         "text" => {
-                                            if let Some(txt) = block.get("text").and_then(|v| v.as_str())
+                                            if let Some(txt) =
+                                                block.get("text").and_then(|v| v.as_str())
                                                 && !txt.trim().is_empty()
                                             {
                                                 text_buf.push(txt.to_string());
@@ -2103,7 +2111,9 @@ pub fn parse_omp_file(
                                         }
                                         "thinking" => {
                                             flush(&mut text_buf, &mut turns, &mut next_seq);
-                                            if let Some(th) = block.get("thinking").and_then(|v| v.as_str()) {
+                                            if let Some(th) =
+                                                block.get("thinking").and_then(|v| v.as_str())
+                                            {
                                                 let clean = sanitize_text(th);
                                                 if !clean.trim().is_empty() {
                                                     turns.push(ParsedTurn {
@@ -2130,8 +2140,10 @@ pub fn parse_omp_file(
                                                 .or_else(|| block.get("input"))
                                                 .map(|v| v.to_string())
                                                 .unwrap_or_default();
-                                            let (capped, truncated) =
-                                                cap_content(format!("{name}: {args_str}"), tool_result_cap);
+                                            let (capped, truncated) = cap_content(
+                                                format!("{name}: {args_str}"),
+                                                tool_result_cap,
+                                            );
                                             turns.push(ParsedTurn {
                                                 seq: next_seq,
                                                 timestamp: ts.clone(),
@@ -2219,8 +2231,20 @@ pub fn parse_omp_file(
         }),
         git_branch: None,
         title,
-        started_at: started_at.or_else(|| if full_replace { Some(fallback_ts.clone()) } else { None }),
-        updated_at: updated_at.or_else(|| if full_replace { Some(fallback_ts) } else { None }),
+        started_at: started_at.or_else(|| {
+            if full_replace {
+                Some(fallback_ts.clone())
+            } else {
+                None
+            }
+        }),
+        updated_at: updated_at.or({
+            if full_replace {
+                Some(fallback_ts)
+            } else {
+                None
+            }
+        }),
         is_subagent: false,
         parent_session_id: None,
         preview,

@@ -1,5 +1,4 @@
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -87,12 +86,11 @@ fn extract_content_array(content: &serde_json::Value) -> String {
         serde_json::Value::Array(arr) => {
             let mut texts = Vec::new();
             for item in arr {
-                if let Some(t) = item.get("type").and_then(|t| t.as_str()) {
-                    if t == "text" {
-                        if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                            texts.push(text.to_string());
-                        }
-                    }
+                if let Some(t) = item.get("type").and_then(|t| t.as_str())
+                    && t == "text"
+                    && let Some(text) = item.get("text").and_then(|t| t.as_str())
+                {
+                    texts.push(text.to_string());
                 }
             }
             texts.join(" ")
@@ -252,16 +250,15 @@ fn bench_metadata_preload(c: &mut Criterion) {
     c.bench_function("preload_session_metadata", |b| {
         b.iter(|| {
             let content = fs::read_to_string(black_box(&openclaw_path)).unwrap();
-            if let Some(first_line) = content.lines().next() {
-                if let Ok(record) = serde_json::from_str::<serde_json::Value>(first_line) {
-                    if record.get("type").and_then(|t| t.as_str()) == Some("session") {
-                        let _cwd = record.get("cwd").and_then(|c| c.as_str()).unwrap_or("");
-                        let _ts = record
-                            .get("timestamp")
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("");
-                    }
-                }
+            if let Some(first_line) = content.lines().next()
+                && let Ok(record) = serde_json::from_str::<serde_json::Value>(first_line)
+                && record.get("type").and_then(|t| t.as_str()) == Some("session")
+            {
+                let _cwd = record.get("cwd").and_then(|c| c.as_str()).unwrap_or("");
+                let _ts = record
+                    .get("timestamp")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
             }
         })
     });

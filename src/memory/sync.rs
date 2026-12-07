@@ -115,10 +115,7 @@ fn omp_session_roots() -> Vec<(String, PathBuf)> {
         for entry in entries.flatten() {
             let p = entry.path().join("agent").join("sessions");
             if p.is_dir() {
-                let name = format!(
-                    ".omp/profiles/{}",
-                    entry.file_name().to_string_lossy()
-                );
+                let name = format!(".omp/profiles/{}", entry.file_name().to_string_lossy());
                 roots.push((name, p));
             }
         }
@@ -604,8 +601,7 @@ fn find_agy_same_dir_sibling<'a>(
         let same_session = sib_wm.session_id == target_session_id;
         let same_default_fallback = agy_isolated_launcher(&item.profile).is_none()
             && sib_wm.session_id == agy_default_fallback_session_id(&item.native_hint);
-        let same_legacy =
-            agy_legacy_conv_id(&sib_wm.session_id) == Some(item.native_hint.as_str());
+        let same_legacy = agy_legacy_conv_id(&sib_wm.session_id) == Some(item.native_hint.as_str());
         if !(same_session || same_default_fallback || same_legacy) {
             continue;
         }
@@ -866,9 +862,7 @@ fn commit_chunk(
             let p = &patches[i];
             let departs = p.full_replace
                 && had_watermark.get(&p.source_path).is_some_and(|prev| {
-                    p.skip_reason.is_some()
-                        || p.session_id != prev.session_id
-                        || p.turns.is_empty()
+                    p.skip_reason.is_some() || p.session_id != prev.session_id || p.turns.is_empty()
                 });
             if departs { 0u8 } else { 1u8 }
         });
@@ -876,8 +870,7 @@ fn commit_chunk(
         for idx in order {
             let p = &patches[idx];
             let prev = had_watermark.get(&p.source_path);
-            let is_same_dir_upgrade =
-                prev.is_some_and(|w| w.source_path != p.source_path);
+            let is_same_dir_upgrade = prev.is_some_and(|w| w.source_path != p.source_path);
             let mut session_id = p.session_id.clone();
             let mut target_wm_session_id = session_id.clone();
             let mut agy_is_takeover = false;
@@ -923,14 +916,12 @@ fn commit_chunk(
                     }
                 }
 
-                let other_wm =
-                    has_other_profile_agy_watermark(&tx, &session_id, &p.source_path)?;
+                let other_wm = has_other_profile_agy_watermark(&tx, &session_id, &p.source_path)?;
                 let existing_sess_path = session_source_path(&tx, &session_id)?;
                 let other_sess_owner = existing_sess_path
                     .as_deref()
                     .is_some_and(|sp| !same_agy_conv_dir(sp, &p.source_path));
-                let takeover_allowed =
-                    collided_agy_sessions.contains(&session_id) && !other_wm;
+                let takeover_allowed = collided_agy_sessions.contains(&session_id) && !other_wm;
 
                 if other_wm || (other_sess_owner && !takeover_allowed) {
                     if p.full_replace {
@@ -951,11 +942,8 @@ fn commit_chunk(
                             files_refused += 1;
                             continue;
                         };
-                        let cand_other_wm = has_other_profile_agy_watermark(
-                            &tx,
-                            &candidate,
-                            &p.source_path,
-                        )?;
+                        let cand_other_wm =
+                            has_other_profile_agy_watermark(&tx, &candidate, &p.source_path)?;
                         let cand_other_sess = session_source_path(&tx, &candidate)?
                             .as_deref()
                             .is_some_and(|sp| !same_agy_conv_dir(sp, &p.source_path));
@@ -1002,8 +990,7 @@ fn commit_chunk(
                     .as_deref()
                     .is_some_and(|sp| !same_agy_conv_dir(sp, &p.source_path));
 
-                let staying_on_prev =
-                    prev.is_some_and(|w| w.session_id == session_id);
+                let staying_on_prev = prev.is_some_and(|w| w.session_id == session_id);
                 let should_delete_turns = p.full_replace
                     && !(agy_is_takeover && p.turns.is_empty() && p.skip_reason.is_none())
                     && (staying_on_prev || (target_sess_path.is_some() && !agy_is_takeover))
@@ -1273,14 +1260,14 @@ fn commit_chunk(
                                     || collided_agy_sessions.contains(&prev_wm.session_id)
                                 {
                                     delete_session_turns(&tx, &prev_wm.session_id, fts_mode)?;
-                                    delete_session_row
-                                        .execute([&prev_wm.session_id])
-                                        .map_err(|e| {
+                                    delete_session_row.execute([&prev_wm.session_id]).map_err(
+                                        |e| {
                                             format!(
                                                 "delete orphaned session {}: {e}",
                                                 prev_wm.session_id
                                             )
-                                        })?;
+                                        },
+                                    )?;
                                 }
                             }
                         }
@@ -1377,31 +1364,31 @@ pub fn maybe_auto_sync(db_override: Option<&Path>, no_sync: bool) {
     let mut fts_mode = FtsMode::Weighted;
     let mut tool_result_cap = 16384usize;
 
-    if db_path.exists() {
-        if let Ok(conn) = super::db::open_read(&db_path) {
-            let last_sync: u64 = conn
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'last_synced_at'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            if now_secs.saturating_sub(last_sync) < ttl_secs {
-                return;
-            }
-            if let Ok(m) = super::db::read_fts_mode(&conn) {
-                fts_mode = m;
-            }
-            if let Ok(cap_s) = conn.query_row(
-                "SELECT value FROM meta WHERE key = 'tool_result_cap'",
+    if db_path.exists()
+        && let Ok(conn) = super::db::open_read(&db_path)
+    {
+        let last_sync: u64 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'last_synced_at'",
                 [],
                 |r| r.get::<_, String>(0),
-            ) && let Ok(cap) = cap_s.parse::<usize>()
-            {
-                tool_result_cap = cap;
-            }
+            )
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if now_secs.saturating_sub(last_sync) < ttl_secs {
+            return;
+        }
+        if let Ok(m) = super::db::read_fts_mode(&conn) {
+            fts_mode = m;
+        }
+        if let Ok(cap_s) = conn.query_row(
+            "SELECT value FROM meta WHERE key = 'tool_result_cap'",
+            [],
+            |r| r.get::<_, String>(0),
+        ) && let Ok(cap) = cap_s.parse::<usize>()
+        {
+            tool_result_cap = cap;
         }
     }
 
@@ -1451,9 +1438,17 @@ pub fn maybe_auto_sync(db_override: Option<&Path>, no_sync: bool) {
     }
 }
 
+type DirtyFile<'a> = (
+    &'a DiscoveredFile,
+    Option<&'a Watermark>,
+    Option<(String, &'a Watermark)>,
+    bool,
+);
+
 fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
     let start = Instant::now();
-    let full_scope = args.harness.is_empty() && args.since_days.is_none() && args.file_list.is_none();
+    let full_scope =
+        args.harness.is_empty() && args.since_days.is_none() && args.file_list.is_none();
     let db_path = args.db.unwrap_or_else(default_db_path);
     let mut conn = open_write(&db_path, args.fts_mode, args.tool_result_cap, args.rebuild)?;
     let watermarks = load_watermarks(&conn)?;
@@ -1481,56 +1476,51 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
 
     // Filter out files whose (file_size, mtime_ns) match their recorded watermark,
     // except agy files whose watermark shares a session_id across multiple conversation directories.
-    let mut dirty: Vec<(&DiscoveredFile, Option<&Watermark>, Option<(String, &Watermark)>, bool)> =
-        discovered
-            .par_iter()
-            .filter_map(|item| {
-                let meta = fs::metadata(&item.path).ok()?;
-                let size = meta.len();
-                let mtime_ns = mtime_to_ns(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
-                let key = item.path.to_string_lossy();
-                if let Some(wm) = watermarks.get(key.as_ref()) {
-                    let force_reparse = item.harness == Harness::Agy
-                        && (agy_collision.collided.contains(&wm.session_id)
-                            || agy_session_claimed_by_other_dir(
-                                &agy_collision.owners,
-                                &wm.session_id,
-                                key.as_ref(),
-                            ));
-                    if !force_reparse
-                        && !wm.needs_full_replace
-                        && wm.file_size == size
-                        && wm.mtime_ns == mtime_ns
-                    {
-                        return None;
-                    }
-                    return Some((item, Some(wm), None, force_reparse));
-                }
-                if item.harness == Harness::Agy {
-                    let mut target_sid = agy_session_id(&item.profile, &item.native_hint);
-                    if agy_isolated_launcher(&item.profile).is_none()
-                        && agy_session_claimed_by_other_dir(
+    let mut dirty: Vec<DirtyFile> = discovered
+        .par_iter()
+        .filter_map(|item| {
+            let meta = fs::metadata(&item.path).ok()?;
+            let size = meta.len();
+            let mtime_ns = mtime_to_ns(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+            let key = item.path.to_string_lossy();
+            if let Some(wm) = watermarks.get(key.as_ref()) {
+                let force_reparse = item.harness == Harness::Agy
+                    && (agy_collision.collided.contains(&wm.session_id)
+                        || agy_session_claimed_by_other_dir(
                             &agy_collision.owners,
-                            &target_sid,
+                            &wm.session_id,
                             key.as_ref(),
-                        )
-                    {
-                        target_sid = agy_default_fallback_session_id(&item.native_hint);
-                    }
-                    let sibling = find_agy_same_dir_sibling(
-                        item,
-                        &target_sid,
-                        &watermarks,
-                        &agy_collision,
-                    );
-                    let force_reparse = sibling
-                        .as_ref()
-                        .is_some_and(|(_, sw)| agy_collision.collided.contains(&sw.session_id));
-                    return Some((item, None, sibling, force_reparse));
+                        ));
+                if !force_reparse
+                    && !wm.needs_full_replace
+                    && wm.file_size == size
+                    && wm.mtime_ns == mtime_ns
+                {
+                    return None;
                 }
-                Some((item, None, None, false))
-            })
-            .collect();
+                return Some((item, Some(wm), None, force_reparse));
+            }
+            if item.harness == Harness::Agy {
+                let mut target_sid = agy_session_id(&item.profile, &item.native_hint);
+                if agy_isolated_launcher(&item.profile).is_none()
+                    && agy_session_claimed_by_other_dir(
+                        &agy_collision.owners,
+                        &target_sid,
+                        key.as_ref(),
+                    )
+                {
+                    target_sid = agy_default_fallback_session_id(&item.native_hint);
+                }
+                let sibling =
+                    find_agy_same_dir_sibling(item, &target_sid, &watermarks, &agy_collision);
+                let force_reparse = sibling
+                    .as_ref()
+                    .is_some_and(|(_, sw)| agy_collision.collided.contains(&sw.session_id));
+                return Some((item, None, sibling, force_reparse));
+            }
+            Some((item, None, None, false))
+        })
+        .collect();
 
     if dirty.iter().any(|(_, _, _, force_reparse)| *force_reparse) {
         // Order isolated-profile splits BEFORE default-profile rebuilds (across chunks too)
@@ -1551,7 +1541,9 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
     let files_skipped_unchanged = files_discovered - dirty.len();
 
     // Only load auxiliary metadata maps if there are dirty files for those harnesses
-    let has_dirty_claude = dirty.iter().any(|(d, _, _, _)| d.harness == Harness::Claude);
+    let has_dirty_claude = dirty
+        .iter()
+        .any(|(d, _, _, _)| d.harness == Harness::Claude);
     let has_dirty_agy = dirty.iter().any(|(d, _, _, _)| d.harness == Harness::Agy);
 
     let claude_index_meta: HashMap<String, ClaudeIndexMeta> = if has_dirty_claude {
@@ -1561,7 +1553,10 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
     };
     let mut agy_summaries: HashMap<PathBuf, HashMap<String, AgySummary>> = HashMap::new();
     if has_dirty_agy {
-        for (d, _, _, _) in dirty.iter().filter(|(d, _, _, _)| d.harness == Harness::Agy) {
+        for (d, _, _, _) in dirty
+            .iter()
+            .filter(|(d, _, _, _)| d.harness == Harness::Agy)
+        {
             agy_summaries
                 .entry(d.config_dir.clone())
                 .or_insert_with(|| load_agy_summaries(&d.config_dir));
@@ -1674,7 +1669,9 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         offset,
                         next_seq,
                         args.tool_result_cap,
-                        agy_summaries.get(&item.config_dir).unwrap_or(&no_agy_summaries),
+                        agy_summaries
+                            .get(&item.config_dir)
+                            .unwrap_or(&no_agy_summaries),
                         prev_file_size,
                     ),
                     Harness::Omp => parse_omp_file(
@@ -1901,7 +1898,14 @@ mod tests {
             dummy_watermark("agy:parent-compact-id"),
         );
         assert_eq!(
-            resolve_agy_parent_session_id(cfg, ".agy-sigint", "parent-1", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                cfg,
+                ".agy-sigint",
+                "parent-1",
+                &wms,
+                &collision,
+                &remapped
+            ),
             "agy:parent-compact-id"
         );
 
@@ -1912,7 +1916,14 @@ mod tests {
             dummy_watermark("agy:parent-full-id"),
         );
         assert_eq!(
-            resolve_agy_parent_session_id(cfg, ".agy-sigint", "parent-1", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                cfg,
+                ".agy-sigint",
+                "parent-1",
+                &wms,
+                &collision,
+                &remapped
+            ),
             "agy:parent-full-id"
         );
     }
@@ -1935,11 +1946,25 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_agy_parent_session_id(cfg, ".agy-sigint", traversal, &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                cfg,
+                ".agy-sigint",
+                traversal,
+                &wms,
+                &collision,
+                &remapped
+            ),
             format!("agy:sigint:{traversal}")
         );
         assert_eq!(
-            resolve_agy_parent_session_id(cfg, ".agy-sigint", "bad:id", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                cfg,
+                ".agy-sigint",
+                "bad:id",
+                &wms,
+                &collision,
+                &remapped
+            ),
             "agy:sigint:bad:id"
         );
     }
@@ -1960,7 +1985,14 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_agy_parent_session_id(sigint_cfg, ".agy-sigint", "parent-2", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                sigint_cfg,
+                ".agy-sigint",
+                "parent-2",
+                &wms,
+                &collision,
+                &remapped
+            ),
             "agy:sigint:parent-2"
         );
     }
@@ -1977,7 +2009,14 @@ mod tests {
         let remapped = HashMap::new();
 
         assert_eq!(
-            resolve_agy_parent_session_id(default_cfg, "antigravity-cli", "parent-3", &wms, &collision, &remapped),
+            resolve_agy_parent_session_id(
+                default_cfg,
+                "antigravity-cli",
+                "parent-3",
+                &wms,
+                &collision,
+                &remapped
+            ),
             "agy:.default:parent-3"
         );
     }
