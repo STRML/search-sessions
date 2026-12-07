@@ -1514,6 +1514,13 @@ pub fn agy_session_id(profile: &str, conv_id: &str) -> String {
     }
 }
 
+/// Collision-free fallback id for a default-profile agy conversation when `agy:<id>` is already
+/// claimed by an isolated profile's legacy index entry. Isolated profile names forbid `.`, so
+/// `agy:.default:<id>` cannot collide with any `agy:<name>:<id>` or `agy:<id>`.
+pub fn agy_default_fallback_session_id(conv_id: &str) -> String {
+    format!("agy:.default:{conv_id}")
+}
+
 /// Build a shell-quoted resume command from persisted session columns (used to migrate
 /// pre-quoting databases and sanitize read-only queries against unmigrated databases).
 /// When `project_path == "unknown"`, `stored_resume_cmd` disambiguates a real relative directory
