@@ -11,9 +11,9 @@ use crate::claude_config_dirs;
 
 use super::db::{delete_session_turns, open_write};
 use super::parsers::{
-    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, classify_skip_reason,
-    load_agy_summaries, load_claude_index_meta, mtime_to_ns, parse_agy_file, parse_claude_file,
-    parse_codex_file, parse_omp_file, valid_agy_conv_id,
+    AgySummary, ClaudeIndexMeta, SessionPatch, agy_isolated_launcher, agy_session_id,
+    classify_skip_reason, load_agy_summaries, load_claude_index_meta, mtime_to_ns, parse_agy_file,
+    parse_claude_file, parse_codex_file, parse_omp_file, valid_agy_conv_id,
 };
 use super::{FtsMode, Harness, SyncArgs, default_db_path};
 
@@ -283,6 +283,62 @@ fn agy_profile_for_base(base: &Path) -> String {
     "antigravity-cli".to_string()
 }
 
+fn lookup_watermark_session_id(
+    candidate: &Path,
+    watermarks: &HashMap<String, Watermark>,
+) -> Option<String> {
+    if let Some(key) = candidate.to_str()
+        && let Some(wm) = watermarks.get(key).filter(|w| !w.session_id.is_empty())
+    {
+        return Some(wm.session_id.clone());
+    }
+    let canon = fs::canonicalize(candidate).ok()?;
+    for (path, wm) in watermarks {
+        if wm.session_id.is_empty() {
+            continue;
+        }
+        if fs::canonicalize(path).ok().as_ref() == Some(&canon) {
+            return Some(wm.session_id.clone());
+        }
+    }
+    None
+}
+
+/// Resolve an agy child's `parent_session_id` through the parent's watermark in the same profile
+/// (`config_dir`), preserving legacy `agy:<parent>` IDs when the parent was indexed before
+/// isolated-profile namespacing. Mirrors `discover_files` transcript selection so a stale
+/// watermark for a deleted `transcript_full.jsonl` cannot override an active `transcript.jsonl`.
+fn resolve_agy_parent_session_id(
+    config_dir: &Path,
+    profile: &str,
+    parent_conv_id: &str,
+    watermarks: &HashMap<String, Watermark>,
+) -> String {
+    if !valid_agy_conv_id(parent_conv_id) {
+        return agy_session_id(profile, parent_conv_id);
+    }
+    let logs = config_dir
+        .join("brain")
+        .join(parent_conv_id)
+        .join(".system_generated")
+        .join("logs");
+    let full = logs.join("transcript_full.jsonl");
+    let compact = logs.join("transcript.jsonl");
+
+    if full.is_file() {
+        return lookup_watermark_session_id(&full, watermarks)
+            .unwrap_or_else(|| agy_session_id(profile, parent_conv_id));
+    }
+    if compact.is_file() {
+        return lookup_watermark_session_id(&compact, watermarks)
+            .unwrap_or_else(|| agy_session_id(profile, parent_conv_id));
+    }
+
+    lookup_watermark_session_id(&full, watermarks)
+        .or_else(|| lookup_watermark_session_id(&compact, watermarks))
+        .unwrap_or_else(|| agy_session_id(profile, parent_conv_id))
+}
+
 fn load_file_list(path: &Path) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>), String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read --file-list {}: {e}", path.display()))?;
@@ -392,6 +448,7 @@ fn commit_chunk(
     conn: &mut Connection,
     patches: &[SessionPatch],
     had_watermark: &HashSet<String>,
+    authoritative_parent: &HashSet<String>,
     fts_mode: FtsMode,
 ) -> Result<usize, String> {
     let tx = conn
@@ -425,6 +482,14 @@ fn commit_chunk(
                     updated_at = CASE
                         WHEN excluded.updated_at > sessions.updated_at THEN excluded.updated_at
                         ELSE sessions.updated_at
+                    END,
+                    is_subagent = CASE
+                        WHEN ?15 = 1 THEN excluded.is_subagent
+                        ELSE sessions.is_subagent
+                    END,
+                    parent_session_id = CASE
+                        WHEN ?15 = 1 THEN excluded.parent_session_id
+                        ELSE sessions.parent_session_id
                     END,
                     preview = CASE
                         WHEN sessions.preview = '' AND excluded.preview != '' THEN excluded.preview
@@ -545,6 +610,11 @@ fn commit_chunk(
                     }
                 }
 
+                let update_parent: i64 = if authoritative_parent.contains(&p.source_path) {
+                    1
+                } else {
+                    0
+                };
                 upsert_session
                     .execute(params![
                         p.session_id,
@@ -561,6 +631,7 @@ fn commit_chunk(
                         p.preview.as_deref().unwrap_or(""),
                         p.source_path,
                         p.resume_cmd.as_deref().unwrap_or(""),
+                        update_parent,
                     ])
                     .map_err(|e| format!("upsert session {}: {e}", p.session_id))?;
             }
@@ -877,8 +948,23 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                     ),
                 }?;
 
-                if let Some(w) = wm.filter(|_| item.harness == Harness::Agy) {
-                    patch.session_id.clone_from(&w.session_id);
+                if item.harness == Harness::Agy {
+                    if let Some(w) = wm {
+                        patch.session_id.clone_from(&w.session_id);
+                    }
+                    if let Some(parent_conv_id) = agy_summaries
+                        .get(&item.config_dir)
+                        .and_then(|m| m.get(&item.native_hint))
+                        .map(|s| s.parent_conversation_id.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        patch.parent_session_id = Some(resolve_agy_parent_session_id(
+                            &item.config_dir,
+                            &item.profile,
+                            parent_conv_id,
+                            &watermarks,
+                        ));
+                    }
                 }
                 if patch.full_replace && patch.skip_reason.is_none() {
                     if let Some(reason) = classify_skip_reason(
@@ -898,11 +984,23 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
 
         let mut ok_patches = Vec::with_capacity(parsed.len());
         let mut had_wm = HashSet::new();
+        let mut authoritative_parent = HashSet::new();
         for (idx, res) in parsed.into_iter().enumerate() {
             match res {
                 Ok(p) => {
-                    if chunk[idx].1.is_some() {
+                    let (item, prev_wm) = chunk[idx];
+                    if prev_wm.is_some() {
                         had_wm.insert(p.source_path.clone());
+                    }
+                    let has_parent_meta = match item.harness {
+                        Harness::Claude => true,
+                        Harness::Agy => agy_summaries
+                            .get(&item.config_dir)
+                            .is_some_and(|m| m.contains_key(&item.native_hint)),
+                        Harness::Codex | Harness::Omp => p.full_replace,
+                    };
+                    if has_parent_meta {
+                        authoritative_parent.insert(p.source_path.clone());
                     }
                     if p.skip_reason.is_some() {
                         files_skipped_noise += 1;
@@ -919,7 +1017,13 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         }
 
         if !ok_patches.is_empty() {
-            turns_added += commit_chunk(&mut conn, &ok_patches, &had_wm, args.fts_mode)?;
+            turns_added += commit_chunk(
+                &mut conn,
+                &ok_patches,
+                &had_wm,
+                &authoritative_parent,
+                args.fts_mode,
+            )?;
         }
     }
 
@@ -956,4 +1060,91 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
         elapsed_ms,
         db_size_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_watermark(session_id: &str) -> Watermark {
+        Watermark {
+            session_id: session_id.to_string(),
+            file_size: 10,
+            mtime_ns: 1,
+            byte_offset: 10,
+            last_seq: 0,
+            skipped: false,
+            skip_reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_agy_parent_prefers_full_over_compact_watermark() {
+        let cfg = Path::new("/tmp/home/.agy-sigint/.gemini/antigravity-cli");
+        let logs = cfg.join("brain/parent-1/.system_generated/logs");
+        let mut wms = HashMap::new();
+        wms.insert(
+            logs.join("transcript.jsonl").to_string_lossy().into_owned(),
+            dummy_watermark("agy:parent-compact-id"),
+        );
+        assert_eq!(
+            resolve_agy_parent_session_id(cfg, ".agy-sigint", "parent-1", &wms),
+            "agy:parent-compact-id"
+        );
+
+        wms.insert(
+            logs.join("transcript_full.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            dummy_watermark("agy:parent-full-id"),
+        );
+        assert_eq!(
+            resolve_agy_parent_session_id(cfg, ".agy-sigint", "parent-1", &wms),
+            "agy:parent-full-id"
+        );
+    }
+
+    #[test]
+    fn resolve_agy_parent_rejects_invalid_and_traversal_conv_ids() {
+        let cfg = Path::new("/tmp/home/.agy-sigint/.gemini/antigravity-cli");
+        let traversal = "../../.gemini/antigravity-cli/brain/parent-1";
+        let mut wms = HashMap::new();
+        // Even if the raw joined path were present in watermarks, invalid conv ids must never be looked up.
+        let joined = cfg
+            .join("brain")
+            .join(traversal)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        wms.insert(
+            joined.to_string_lossy().into_owned(),
+            dummy_watermark("agy:hijacked"),
+        );
+
+        assert_eq!(
+            resolve_agy_parent_session_id(cfg, ".agy-sigint", traversal, &wms),
+            format!("agy:sigint:{traversal}")
+        );
+        assert_eq!(
+            resolve_agy_parent_session_id(cfg, ".agy-sigint", "bad:id", &wms),
+            "agy:sigint:bad:id"
+        );
+    }
+
+    #[test]
+    fn resolve_agy_parent_ignores_other_profile_watermarks() {
+        let default_cfg = Path::new("/tmp/home/.gemini/antigravity-cli");
+        let sigint_cfg = Path::new("/tmp/home/.agy-sigint/.gemini/antigravity-cli");
+        let mut wms = HashMap::new();
+        wms.insert(
+            default_cfg
+                .join("brain/parent-2/.system_generated/logs/transcript_full.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            dummy_watermark("agy:parent-2"),
+        );
+
+        assert_eq!(
+            resolve_agy_parent_session_id(sigint_cfg, ".agy-sigint", "parent-2", &wms),
+            "agy:sigint:parent-2"
+        );
+    }
 }

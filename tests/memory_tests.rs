@@ -1510,3 +1510,176 @@ fn test_legacy_unquoted_resume_cmds_sanitized_on_read_and_migrated_on_sync() {
     assert_eq!(lit_cmd, "cd 'unknown' && agy --conversation 'conv-lit-unknown'");
     assert_eq!(missing_cmd, "agy --conversation 'conv-missing-proj'");
 }
+
+fn write_agy_conv(
+    home: &std::path::Path,
+    base_rel: &str,
+    conv: &str,
+    transcript_file: &str,
+    workspace: &str,
+    parent_conv: &str,
+    needle: &str,
+) {
+    let base = home.join(base_rel);
+    let logs = base.join(format!("brain/{conv}/.system_generated/logs"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        logs.join(transcript_file),
+        format!("{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"<USER_REQUEST>\\n{needle}\\n</USER_REQUEST>\"}}\n"),
+    )
+    .unwrap();
+    let conn = Connection::open(base.join("conversation_summaries.db")).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, agent_name TEXT, parent_conversation_id TEXT, last_modified_time TEXT)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO conversation_summaries VALUES (?1, 'T', ?2, '', ?3, '2026-12-01 10:00:01+00:00')",
+        [conv, &format!("[\"file://{workspace}\"]"), parent_conv],
+    )
+    .unwrap();
+}
+
+fn agy_subagent_row(db: &std::path::Path, session_id: &str) -> (i64, Option<String>) {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT is_subagent, parent_session_id FROM sessions WHERE session_id = ?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn test_agy_child_resolves_legacy_watermarked_parent() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let sigint = ".agy-sigint/.gemini/antigravity-cli";
+    let db = home.join("idx.sqlite");
+
+    // Parent indexed via transcript_full.jsonl and another via compact transcript.jsonl
+    write_agy_conv(home, sigint, "parent-1", "transcript_full.jsonl", "/Users/test/kevin", "", "parent_full_needle");
+    write_agy_conv(home, sigint, "parent-compact", "transcript.jsonl", "/Users/test/kevin", "", "parent_compact_needle");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:parent-1", "agy:parent-1");
+    index_under_legacy_id(&db, "agy:sigint:parent-compact", "agy:parent-compact");
+
+    // Add children referencing those legacy-indexed parents
+    write_agy_conv(home, sigint, "child-1", "transcript_full.jsonl", "/Users/test/kevin", "parent-1", "child_full_needle");
+    write_agy_conv(home, sigint, "child-compact", "transcript_full.jsonl", "/Users/test/kevin", "parent-compact", "child_compact_needle");
+    // Add a child whose summary initially has no parent, then gains one on re-sync
+    write_agy_conv(home, sigint, "child-late", "transcript_full.jsonl", "/Users/test/kevin", "", "child_late_first");
+    sync_agy(home, &db);
+
+    assert_eq!(agy_subagent_row(&db, "agy:sigint:child-1"), (1, Some("agy:parent-1".to_string())));
+    assert_eq!(agy_subagent_row(&db, "agy:sigint:child-compact"), (1, Some("agy:parent-compact".to_string())));
+    assert_eq!(agy_subagent_row(&db, "agy:sigint:child-late"), (0, None));
+
+    // Now populate parent_conversation_id for child-late and append a turn so it re-syncs
+    {
+        let conn = Connection::open(home.join(sigint).join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "UPDATE conversation_summaries SET parent_conversation_id = 'parent-1' WHERE conversation_id = 'child-late'",
+            [],
+        )
+        .unwrap();
+    }
+    append_agy_turn(home, sigint, "child-late", "child_late_second");
+    sync_agy(home, &db);
+    assert_eq!(agy_subagent_row(&db, "agy:sigint:child-late"), (1, Some("agy:parent-1".to_string())));
+
+    // Verify CLI list --include-subagents --json exposes resolved parent_session_id
+    let list_out = Command::new(bin())
+        .env("HOME", home)
+        .args(["list", "--db", db.to_str().unwrap(), "--no-sync", "--include-subagents", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success(), "list failed: {}", String::from_utf8_lossy(&list_out.stderr));
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let sessions = list_json["sessions"].as_array().unwrap();
+    let find_parent = |sid: &str| {
+        sessions
+            .iter()
+            .find(|s| s["session_id"] == sid)
+            .and_then(|s| s["parent_session_id"].as_str())
+            .map(str::to_string)
+    };
+    assert_eq!(find_parent("agy:sigint:child-1").as_deref(), Some("agy:parent-1"));
+    assert_eq!(find_parent("agy:sigint:child-compact").as_deref(), Some("agy:parent-compact"));
+    assert_eq!(find_parent("agy:sigint:child-late").as_deref(), Some("agy:parent-1"));
+
+    // Verify CLI read --json exposes resolved parent_session_id
+    let read_out = Command::new(bin())
+        .env("HOME", home)
+        .args(["read", "--db", db.to_str().unwrap(), "--no-sync", "--json", "agy:sigint:child-1"])
+        .output()
+        .unwrap();
+    assert!(read_out.status.success(), "read failed: {}", String::from_utf8_lossy(&read_out.stderr));
+    let read_json: Value = serde_json::from_slice(&read_out.stdout).unwrap();
+    assert_eq!(read_json["is_subagent"], true);
+    assert_eq!(read_json["parent_session_id"], "agy:parent-1");
+
+    // Clearing parent_conversation_id in the summary clears is_subagent & parent_session_id on re-sync
+    {
+        let conn = Connection::open(home.join(sigint).join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "UPDATE conversation_summaries SET parent_conversation_id = '' WHERE conversation_id = 'child-late'",
+            [],
+        )
+        .unwrap();
+    }
+    append_agy_turn(home, sigint, "child-late", "child_late_third");
+    sync_agy(home, &db);
+    assert_eq!(agy_subagent_row(&db, "agy:sigint:child-late"), (0, None));
+
+    // When transcript_full.jsonl is deleted leaving transcript.jsonl (indexed under the namespaced id),
+    // a new child must resolve to the active compact transcript's id instead of the stale full watermark.
+    write_agy_conv(home, sigint, "parent-swap", "transcript_full.jsonl", "/Users/test/kevin", "", "swap_full");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:parent-swap", "agy:parent-swap");
+    fs::remove_file(home.join(sigint).join("brain/parent-swap/.system_generated/logs/transcript_full.jsonl")).unwrap();
+    write_agy_conv(home, sigint, "parent-swap", "transcript.jsonl", "/Users/test/kevin", "", "swap_compact");
+    sync_agy(home, &db);
+    write_agy_conv(home, sigint, "child-swap", "transcript_full.jsonl", "/Users/test/kevin", "parent-swap", "swap_child");
+    sync_agy(home, &db);
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-swap"),
+        (1, Some("agy:sigint:parent-swap".to_string()))
+    );
+}
+
+#[test]
+fn test_default_profile_parent_does_not_hijack_isolated_profile_child() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let default_base = ".gemini/antigravity-cli";
+    let sigint = ".agy-sigint/.gemini/antigravity-cli";
+    let db = home.join("idx.sqlite");
+
+    // Index parent-2 in the DEFAULT profile so agy:parent-2 exists in DB
+    write_agy_conv(home, default_base, "parent-2", "transcript_full.jsonl", "/Users/test/main", "", "default_parent2_needle");
+    sync_agy(home, &db);
+    assert_eq!(agy_subagent_row(&db, "agy:parent-2"), (0, None));
+
+    // Now add brand-new parent-2 and child-2 in .agy-sigint
+    write_agy_conv(home, sigint, "parent-2", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_parent2_needle");
+    write_agy_conv(home, sigint, "child-2", "transcript_full.jsonl", "/Users/test/kevin", "parent-2", "sigint_child2_needle");
+    sync_agy(home, &db);
+
+    assert_eq!(
+        agy_subagent_row(&db, "agy:sigint:child-2"),
+        (1, Some("agy:sigint:parent-2".to_string()))
+    );
+
+    let read_out = Command::new(bin())
+        .env("HOME", home)
+        .args(["read", "--db", db.to_str().unwrap(), "--no-sync", "--json", "agy:sigint:child-2"])
+        .output()
+        .unwrap();
+    assert!(read_out.status.success(), "read failed: {}", String::from_utf8_lossy(&read_out.stderr));
+    let read_json: Value = serde_json::from_slice(&read_out.stdout).unwrap();
+    assert_eq!(read_json["is_subagent"], true);
+    assert_eq!(read_json["parent_session_id"], "agy:sigint:parent-2");
+}
