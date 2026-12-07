@@ -132,6 +132,28 @@ The default database is `search-sessions/sessions.sqlite` in your platform cache
 
 The index stores your session text, including code, file paths, and tool output. It is a plain SQLite file on your disk, so treat it like the transcripts it came from. Delete the file, or run `sync --rebuild`, to start clean.
 
+## Memory hook
+
+`search-sessions hook <claude|codex|agy>` reads a harness hook payload on stdin and prints that harness's context-injection JSON, or nothing. It always exits 0 within 1.5 s.
+
+| Event | Claude Code | Codex | agy | Injects |
+|---|---|---|---|---|
+| Session start | `SessionStart` | `SessionStart` | `SessionStart` | up to 5 recent sessions from the same git repo |
+| Prompt with a recall cue ("last time", "did we", "we decided", ...) | `UserPromptSubmit` | `UserPromptSubmit` | `PreInvocation` | up to 3 sessions matching the prompt, same repo first |
+
+Output is pointers only, one line per session: date, harness, title and id. The agent opens one with `search-sessions read <id>`. A title that looks like it holds a credential is withheld whole. Two sessions belong to the same repo when their directories share a git common dir, so the main checkout and its linked worktrees see each other's history.
+
+Claude Code (`~/.claude/settings.json`):
+
+```json
+"hooks": {
+  "SessionStart": [{"hooks": [{"type": "command", "command": "search-sessions hook claude", "timeout": 5}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "search-sessions hook claude", "timeout": 5}]}]
+}
+```
+
+Codex takes the same shape in `~/.codex/hooks.json` with `search-sessions hook codex`. agy takes a hook group in `~/.gemini/config/hooks.json` with `SessionStart` and `PreInvocation` handlers running `search-sessions hook agy`.
+
 ## Using it from an agent
 
 Give your agent a recall skill: a short instruction file that says when a question is about past work ("did we try X", "why did we pick Y"), run `search-sessions fts` first, then `search-sessions read` on the best hit, and answer from the turns it read instead of from memory. A minimal version:

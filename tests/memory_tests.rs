@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rusqlite::Connection;
@@ -876,6 +876,1330 @@ fn test_file_list_label_cannot_override_agy_profile_from_path() {
     );
 }
 
+fn run_hook(home: &TempDir, harness: &str, payload: &Value) -> std::process::Output {
+    let db = home.path().join("sessions.sqlite");
+    Command::new(bin())
+        .args(["hook", harness, "--db", db.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())?;
+            child.wait_with_output()
+        })
+        .unwrap()
+}
+
+fn hook_home() -> TempDir {
+    hook_home_with_mode("weighted")
+}
+
+fn hook_home_with_mode(mode: &str) -> TempDir {
+    let home = TempDir::new().unwrap();
+    let db = home.path().join("sessions.sqlite");
+    let project = home.path().join("repo");
+    fs::create_dir_all(&project).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&project)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let corpus = TempDir::new().unwrap();
+    let files = write_fixture_corpus(&corpus);
+    let out = Command::new(bin())
+        .args([
+            "sync",
+            "--db",
+            db.to_str().unwrap(),
+            "--file-list",
+            files.to_str().unwrap(),
+            "--fts-mode",
+            mode,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "fixture sync failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET turn_count = 20, project_path = ?1",
+            [project.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    home
+}
+
+fn hook_cwd(home: &TempDir) -> String {
+    home.path().join("repo").to_string_lossy().into_owned()
+}
+
+fn fake_api_key() -> String {
+    ["sk", "-", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"].concat()
+}
+
+fn add_hook_turn(home: &TempDir, session_id: &str, role: &str, content: &str) {
+    let project = home.path().join("repo");
+    add_hook_session_turn(
+        home,
+        session_id,
+        "claude",
+        project.to_str().unwrap(),
+        session_id,
+        role,
+        content,
+    );
+}
+
+fn add_hook_session_turn(
+    home: &TempDir,
+    session_id: &str,
+    harness: &str,
+    project_path: &str,
+    title: &str,
+    role: &str,
+    content: &str,
+) {
+    let db = home.path().join("sessions.sqlite");
+    let conn = Connection::open(db).unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO sessions
+         (session_id, harness, profile, project_path, title, started_at, updated_at, source_path, turn_count)
+         VALUES (?1, ?2, 'default', ?3, ?4,
+                 '2026-11-20T10:00:00Z', '2026-11-20T10:00:00Z', '/fixture', 20)",
+        rusqlite::params![session_id, harness, project_path, title],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO turns(session_id, seq, timestamp, role, content)
+         VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM turns WHERE session_id=?1),
+                 '2026-11-20T10:00:00Z', ?2, ?3)",
+        rusqlite::params![session_id, role, content],
+    )
+    .unwrap();
+    let rowid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO turns_fts(rowid, prose, tool, thinking)
+         VALUES (?1, CASE WHEN ?2 IN ('user','assistant') THEN ?3 ELSE '' END,
+                    CASE WHEN ?2 IN ('tool_use','tool_result') THEN ?3 ELSE '' END,
+                    CASE WHEN ?2='thinking' THEN ?3 ELSE '' END)",
+        rusqlite::params![rowid, role, content],
+    )
+    .unwrap();
+}
+
+#[test]
+fn hook_e2e_routes_session_start_and_recall_for_each_harness() {
+    let home = hook_home();
+    for harness in ["claude", "codex", "agy"] {
+        add_hook_session_turn(
+            &home,
+            &format!("{harness}:current"),
+            harness,
+            &hook_cwd(&home),
+            "current session",
+            "assistant",
+            "current session turn",
+        );
+    }
+    let probe_db = home.path().join("sessions.sqlite");
+    let probe_conn = Connection::open(&probe_db).unwrap();
+    for (id, preview, turns) in [
+        ("claude:probe", "Run pwd and reply with only its output.", 4),
+        (
+            "claude:swarm-worker",
+            "You are `w1` in room `swarm-x`.",
+            300,
+        ),
+    ] {
+        probe_conn
+            .execute(
+                "INSERT INTO sessions (session_id, harness, profile, project_path, preview, started_at, updated_at, source_path, turn_count)
+                 VALUES (?1, 'claude', 'default', ?4, ?2, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '/fixture', ?3)",
+                rusqlite::params![id, preview, turns, hook_cwd(&home)],
+            )
+            .unwrap();
+    }
+    drop(probe_conn);
+
+    for (harness, event) in [
+        ("claude", "SessionStart"),
+        ("codex", "SessionStart"),
+        ("agy", "SessionStart"),
+    ] {
+        let payload = serde_json::json!({
+            "session_id": format!("{harness}:current"), "conversationId": format!("{harness}:current"),
+            "cwd": hook_cwd(&home), "hookEventName": event, "invocationNum": 0,
+        });
+        let output = run_hook(&home, harness, &payload);
+        assert!(output.status.success(), "{harness} hook failed");
+        if harness != "agy" {
+            let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                parsed["hookSpecificOutput"]["hookEventName"],
+                "SessionStart"
+            );
+        }
+        let text = hook_text(&output.stdout, harness);
+        assert!(text.contains("Fix SQLite WAL Lock"), "{harness}: {text}");
+        assert!(!text.contains(&format!("{harness}:current")));
+        assert!(
+            !text.contains("claude:probe"),
+            "short probe is noise: {text}"
+        );
+        assert!(
+            !text.contains("claude:swarm-worker"),
+            "worker brief is noise: {text}"
+        );
+    }
+
+    Connection::open(home.path().join("sessions.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET turn_count = 0 WHERE session_id NOT IN ('claude:probe', 'claude:swarm-worker')",
+            [],
+        )
+        .unwrap();
+    let probe_only = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:probe-only-current", "cwd":hook_cwd(&home), "hookEventName":"SessionStart"
+        }),
+    );
+    assert!(probe_only.status.success());
+    assert!(probe_only.stdout.is_empty());
+
+    for (harness, event) in [
+        ("claude", "UserPromptSubmit"),
+        ("codex", "UserPromptSubmit"),
+        ("agy", "PreInvocation"),
+    ] {
+        let payload = serde_json::json!({
+            "session_id": format!("{harness}:current"), "conversationId": format!("{harness}:current"),
+            "cwd": hook_cwd(&home), "hookEventName": event, "invocationNum": 0,
+            "prompt": "how did we fix SQLite WAL locks last time? \" : * NOT ^",
+            "lastUserInput": "how did we fix SQLite WAL locks last time? \" : * NOT ^",
+        });
+        let output = run_hook(&home, harness, &payload);
+        assert!(output.status.success(), "{harness} hook failed");
+        if harness != "agy" {
+            let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                parsed["hookSpecificOutput"]["hookEventName"],
+                "UserPromptSubmit"
+            );
+        }
+        let text = hook_text(&output.stdout, harness);
+        assert!(text.contains("Fix SQLite WAL Lock"), "{harness}: {text}");
+        assert!(text.contains("Related past sessions"));
+    }
+
+    for (invocation, expected) in [(0, true), (1, false), (2, false)] {
+        let output = run_hook(
+            &home,
+            "agy",
+            &serde_json::json!({
+                "conversationId":"agy:current", "cwd":hook_cwd(&home),
+                "hookEventName":"PreInvocation", "invocationNum":invocation,
+                "lastUserInput":"how did we fix SQLite WAL locks last time"
+            }),
+        );
+        assert_eq!(
+            !output.stdout.is_empty(),
+            expected,
+            "invocationNum={invocation}"
+        );
+    }
+}
+
+#[test]
+fn hook_e2e_bad_input_missing_db_locked_db_and_watchdog_fail_open() {
+    let home = hook_home();
+    let payload = serde_json::json!({
+        "session_id":"claude:current", "cwd":hook_cwd(&home),
+        "hookEventName":"UserPromptSubmit", "prompt":"how did we fix SQLite WAL locks last time"
+    });
+    let positive = run_hook(&home, "claude", &payload);
+    assert!(String::from_utf8_lossy(&positive.stdout).contains("Fix SQLite WAL Lock"));
+
+    let missing = run_hook_with_args(
+        &home,
+        "claude",
+        &payload,
+        Some(&home.path().join("missing.sqlite")),
+    );
+    assert!(missing.status.success());
+    assert!(missing.stdout.is_empty());
+    for bytes in [b"".as_slice(), b"{ broken".as_slice()] {
+        let output = run_hook_bytes(
+            &home,
+            "claude",
+            &home.path().join("sessions.sqlite"),
+            bytes,
+            false,
+        );
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+
+    let db = home.path().join("sessions.sqlite");
+    let lock = Connection::open(&db).unwrap();
+    lock.execute_batch(
+        "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let locked = run_hook(&home, "claude", &payload);
+    let elapsed = started.elapsed();
+    lock.execute_batch("ROLLBACK;").unwrap();
+    assert!(locked.status.success());
+    assert!(locked.stdout.is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_millis(1_500),
+        "lock took {elapsed:?}"
+    );
+
+    let (held, elapsed) = run_hook_bounded(&home, "claude", &db, b"", true);
+    assert!(held.status.success());
+    assert!(held.stdout.is_empty(), "fail-open prints nothing");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1_400)
+            && elapsed < std::time::Duration::from_millis(1_700),
+        "held stdin must end at the 1.5 s watchdog, ended after {elapsed:?}"
+    );
+}
+
+#[test]
+fn hook_e2e_recall_works_with_flat_and_prose_indexes() {
+    for mode in ["flat", "prose"] {
+        let home = hook_home_with_mode(mode);
+        let output = run_hook(
+            &home,
+            "claude",
+            &serde_json::json!({
+                "session_id":"claude:current", "cwd":hook_cwd(&home),
+                "hookEventName":"UserPromptSubmit", "prompt":"how did we enable SQLite WAL mode last time"
+            }),
+        );
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("claude:sess-claude-1"),
+            "{mode}: {:?}",
+            output.stdout
+        );
+    }
+}
+
+fn run_hook_with_args(
+    home: &TempDir,
+    harness: &str,
+    payload: &Value,
+    db: Option<&Path>,
+) -> std::process::Output {
+    let db = db
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.path().join("sessions.sqlite"));
+    run_hook_bytes(home, harness, &db, payload.to_string().as_bytes(), false)
+}
+
+fn run_hook_bounded(
+    home: &TempDir,
+    harness: &str,
+    db: &Path,
+    payload: &[u8],
+    keep_stdin_open: bool,
+) -> (std::process::Output, std::time::Duration) {
+    use std::io::Read;
+    let mut child = Command::new(bin())
+        .args(["hook", harness, "--db", db.to_str().unwrap()])
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(payload).unwrap();
+    let held_stdin = keep_stdin_open.then_some(stdin);
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(3) {
+            let _ = child.kill();
+            panic!("hook outlived its 1.5 s watchdog by over a second");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let elapsed = started.elapsed();
+    drop(held_stdin);
+    let mut stdout = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+    let mut stderr = Vec::new();
+    child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+    (std::process::Output { status, stdout, stderr }, elapsed)
+}
+
+fn run_hook_bytes(
+    home: &TempDir,
+    harness: &str,
+    db: &Path,
+    payload: &[u8],
+    keep_stdin_open: bool,
+) -> std::process::Output {
+    let mut child = Command::new(bin())
+        .args(["hook", harness, "--db", db.to_str().unwrap()])
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(payload).unwrap();
+    if !keep_stdin_open {
+        drop(stdin);
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn hook_e2e_cue_filter_and_tool_role_have_positive_controls() {
+    let home = hook_home();
+    add_hook_turn(
+        &home,
+        "claude:tool-only-secret",
+        "tool_result",
+        "quartzneedletoolonly cobaltmarker",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:assistant-secret",
+        "claude",
+        &hook_cwd(&home),
+        &format!("quartzneedle {}", fake_api_key()),
+        "assistant",
+        "quartzneedle assistant answer",
+    );
+    add_hook_turn(
+        &home,
+        "claude:current",
+        "assistant",
+        "Existing current session turn.",
+    );
+
+    let tool_only = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current", "cwd": hook_cwd(&home),
+            "hookEventName": "UserPromptSubmit",
+            "prompt": "how did we fix quartzneedletoolonly cobaltmarker last time"
+        }),
+    );
+    assert!(tool_only.status.success());
+    assert!(
+        tool_only.stdout.is_empty(),
+        "tool_result-only hit must not be returned"
+    );
+    let tool_control = Command::new(bin())
+        .args([
+            "fts",
+            "--db",
+            home.path().join("sessions.sqlite").to_str().unwrap(),
+            "--role",
+            "tool_result",
+            "--json",
+            "quartzneedletoolonly",
+            "cobaltmarker",
+        ])
+        .output()
+        .unwrap();
+    assert!(tool_control.status.success());
+    let tool_json: Value = serde_json::from_slice(&tool_control.stdout).unwrap();
+    assert_eq!(
+        tool_json["hits"][0]["session_id"],
+        "claude:tool-only-secret"
+    );
+
+    let prose = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current", "cwd": hook_cwd(&home),
+            "hookEventName": "UserPromptSubmit", "prompt": "how did we answer quartzneedle last time"
+        }),
+    );
+    let prose_text = String::from_utf8_lossy(&prose.stdout);
+    assert!(
+        prose_text.contains("claude:assistant-secret"),
+        "prose control must match"
+    );
+    assert!(
+        !prose_text.contains(&fake_api_key()),
+        "title secret must be redacted"
+    );
+
+    let no_cue = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current", "cwd": hook_cwd(&home),
+            "hookEventName": "UserPromptSubmit", "prompt": "quartzneedle assistant answer"
+        }),
+    );
+    assert!(
+        no_cue.stdout.is_empty(),
+        "no recall cue should produce no output"
+    );
+
+    let garbage = Command::new(bin())
+        .args([
+            "hook",
+            "claude",
+            "--db",
+            home.path().join("sessions.sqlite").to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.take().unwrap().write_all(b"{ garbage")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(garbage.status.success());
+    assert!(garbage.stdout.is_empty());
+
+    let missing_home = TempDir::new().unwrap();
+    let missing = run_hook(
+        &missing_home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:x", "cwd": "/tmp", "prompt": "last time fix quartz"
+        }),
+    );
+    assert!(missing.status.success());
+    assert!(missing.stdout.is_empty());
+}
+
+#[test]
+fn hook_e2e_uses_repo_preference_and_self_exclusion() {
+    let home = hook_home();
+    add_hook_turn(
+        &home,
+        "claude:current",
+        "assistant",
+        "we resolve cobaltneedle in the current session",
+    );
+    let other_session = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:someone-else", "cwd": hook_cwd(&home), "hookEventName":"UserPromptSubmit",
+            "prompt": "how did we cobaltneedle last time"
+        }),
+    );
+    assert!(
+        String::from_utf8_lossy(&other_session.stdout).contains("claude:current"),
+        "fixture must match when it is not the current session"
+    );
+
+    let remote = home.path().join("remote-repo");
+    fs::create_dir_all(&remote).unwrap();
+    add_hook_session_turn(
+        &home,
+        "claude:local-ranking",
+        "claude",
+        &hook_cwd(&home),
+        "local ranking",
+        "assistant",
+        "resolve rankingneedle local answer orleftneedle",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:remote-ranking",
+        "claude",
+        remote.to_str().unwrap(),
+        "remote ranking",
+        "assistant",
+        &format!("{} orleftneedle", "resolve rankingneedle ".repeat(20)),
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:local-right",
+        "claude",
+        &hook_cwd(&home),
+        "local right",
+        "assistant",
+        "orrightneedle local answer",
+    );
+    let ranked = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:ranking-current", "cwd":hook_cwd(&home),
+            "hookEventName":"UserPromptSubmit", "prompt":"how did we resolve rankingneedle last time"
+        }),
+    );
+    let ranked_text = String::from_utf8_lossy(&ranked.stdout);
+    let local_position = ranked_text
+        .find("claude:local-ranking")
+        .expect("local positive control");
+    let remote_position = ranked_text
+        .find("claude:remote-ranking")
+        .expect("remote positive control");
+    assert!(
+        local_position < remote_position,
+        "repo result should rank first: {ranked_text}"
+    );
+    assert!(ranked_text.starts_with("{"), "json output");
+    assert!(
+        hook_text(&ranked.stdout, "claude").starts_with("Related past sessions"),
+        "pointer block carries its header"
+    );
+    let partial = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:ranking-current", "cwd":hook_cwd(&home),
+            "hookEventName":"UserPromptSubmit", "prompt":"how did we orleftneedle orrightneedle last time"
+        }),
+    );
+    let partial_text = String::from_utf8_lossy(&partial.stdout);
+    let local = partial_text
+        .find("claude:local-ranking")
+        .expect("partial match keeps repo hits");
+    let remote = partial_text
+        .find("claude:remote-ranking")
+        .expect("partial match keeps cross-repo hits");
+    assert!(local < remote, "repo hits rank first: {partial_text}");
+    let current_only = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current", "cwd": hook_cwd(&home), "hookEventName":"UserPromptSubmit",
+            "prompt": "how did we cobaltneedle last time"
+        }),
+    );
+    assert!(current_only.status.success());
+    assert!(current_only.stdout.is_empty());
+
+    let db = home.path().join("sessions.sqlite");
+    let conn = Connection::open(db).unwrap();
+    conn.execute(
+        "UPDATE sessions SET project_path=?1 WHERE session_id='claude:sess-claude-1'",
+        [hook_cwd(&home)],
+    )
+    .unwrap();
+    drop(conn);
+    let worktree = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({"session_id":"codex:worktree-current","cwd":hook_cwd(&home),"hookEventName":"SessionStart"}),
+    );
+    assert!(worktree.status.success());
+    let parsed: Value = serde_json::from_slice(&worktree.stdout).unwrap();
+    assert!(
+        parsed["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("Fix SQLite WAL Lock")
+    );
+
+    add_hook_turn(
+        &home,
+        "agy:profile-a:agy-native-current",
+        "assistant",
+        "we discuss profileisolationneedle in prior assistant text",
+    );
+    let other_agy = run_hook(
+        &home,
+        "agy",
+        &serde_json::json!({
+            "conversationId": "agy-someone-else", "cwd": hook_cwd(&home),
+            "lastUserInput": "why did we discuss profileisolationneedle last time",
+            "invocationNum": 0, "hookEventName": "PreInvocation"
+        }),
+    );
+    assert!(
+        String::from_utf8_lossy(&other_agy.stdout).contains("agy-native-current"),
+        "fixture must match when it is not the current session"
+    );
+    let agy_self = run_hook(
+        &home,
+        "agy",
+        &serde_json::json!({
+            "conversationId": "agy-native-current", "cwd": hook_cwd(&home),
+            "lastUserInput": "why did we discuss profileisolationneedle last time",
+            "invocationNum": 0, "hookEventName": "PreInvocation"
+        }),
+    );
+    assert!(agy_self.status.success());
+    assert!(
+        agy_self.stdout.is_empty(),
+        "profile-prefixed native session id must self-exclude"
+    );
+}
+
+#[test]
+fn hook_e2e_linked_worktree_matches_worktree_and_main_roots() {
+    let home = hook_home();
+    let temp = TempDir::new().unwrap();
+    let main = temp.path().join("main");
+    let worktree = temp.path().join("linked");
+    fs::create_dir_all(&main).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&main)
+            .status()
+            .unwrap()
+            .success()
+    );
+    Command::new("git")
+        .args(["config", "user.email", "test@example.invalid"])
+        .current_dir(&main)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "Test"])
+        .current_dir(&main)
+        .status()
+        .unwrap();
+    fs::write(main.join("tracked.txt"), "seed").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "tracked.txt"])
+            .current_dir(&main)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-qm", "seed"])
+            .current_dir(&main)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-qb",
+                "linked",
+                worktree.to_str().unwrap()
+            ])
+            .current_dir(&main)
+            .status()
+            .unwrap()
+            .success()
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:linked-match",
+        "claude",
+        worktree.to_str().unwrap(),
+        "linked title",
+        "assistant",
+        "we fixed worktreeneedle quickly",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:main-match",
+        "claude",
+        main.canonicalize().unwrap().to_str().unwrap(),
+        "main title",
+        "assistant",
+        "we fixed worktreeneedle reliably",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:elsewhere",
+        "claude",
+        temp.path().to_str().unwrap(),
+        "elsewhere title",
+        "assistant",
+        "unrelated",
+    );
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({"session_id":"claude:current","cwd":worktree,"hookEventName":"SessionStart"}),
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("claude:linked-match"),
+        "worktree root: {text}"
+    );
+    assert!(text.contains("claude:main-match"), "main root: {text}");
+    assert!(
+        !text.contains("claude:elsewhere"),
+        "parent of the repos is not a root: {text}"
+    );
+
+    let from_main = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:main-current", "cwd":main, "hookEventName":"SessionStart"
+        }),
+    );
+    let from_main = String::from_utf8_lossy(&from_main.stdout);
+    assert!(
+        from_main.contains("claude:linked-match"),
+        "main checkout sees linked session: {from_main}"
+    );
+    assert!(
+        from_main.contains("claude:main-match"),
+        "main checkout positive control: {from_main}"
+    );
+}
+
+#[test]
+fn hook_e2e_separate_git_dir_links_main_without_core_worktree() {
+    let home = hook_home();
+    let temp = TempDir::new().unwrap();
+    let main = temp.path().join("src").join("main");
+    let meta = temp.path().join("meta").join("storage");
+    let linked = temp.path().join("linked");
+    fs::create_dir_all(&main).unwrap();
+    fs::create_dir_all(meta.parent().unwrap()).unwrap();
+    let git = |args: &[&str], dir: &Path| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?}"
+        );
+    };
+    git(
+        &["init", "-q", "--separate-git-dir", meta.to_str().unwrap()],
+        &main,
+    );
+    git(&["config", "user.email", "test@example.invalid"], &main);
+    git(&["config", "user.name", "Test"], &main);
+    fs::write(main.join("tracked.txt"), "seed").unwrap();
+    git(&["add", "tracked.txt"], &main);
+    git(&["commit", "-qm", "seed"], &main);
+    git(
+        &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()],
+        &main,
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:main-sep",
+        "claude",
+        main.canonicalize().unwrap().to_str().unwrap(),
+        "main sep",
+        "assistant",
+        "x",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:linked-sep",
+        "claude",
+        linked.canonicalize().unwrap().to_str().unwrap(),
+        "linked sep",
+        "assistant",
+        "x",
+    );
+    let start = |home: &TempDir| {
+        let output = run_hook(
+            home,
+            "claude",
+            &serde_json::json!({"session_id":"claude:current","cwd":linked,"hookEventName":"SessionStart"}),
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let output = start(&home);
+    assert!(
+        output.contains("claude:linked-sep"),
+        "linked session positive control: {output}"
+    );
+    assert!(
+        output.contains("claude:main-sep"),
+        "main path shares the common git dir: {output}"
+    );
+}
+
+#[test]
+fn hook_e2e_separate_git_dir_named_git_matches_its_parent_path() {
+    let home = hook_home();
+    let temp = TempDir::new().unwrap();
+    let meta = temp.path().join("meta");
+    let common_git_dir = meta.join(".git");
+    let checkout = meta.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    assert!(
+        Command::new("git")
+            .args([
+                "init",
+                "-q",
+                "--separate-git-dir",
+                common_git_dir.to_str().unwrap()
+            ])
+            .current_dir(&checkout)
+            .status()
+            .unwrap()
+            .success()
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:meta-parent-session",
+        "claude",
+        meta.to_str().unwrap(),
+        "meta parent",
+        "assistant",
+        "x",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:checkout-session",
+        "claude",
+        checkout.to_str().unwrap(),
+        "checkout",
+        "assistant",
+        "x",
+    );
+
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:current", "cwd":checkout, "hookEventName":"SessionStart"
+        }),
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("claude:meta-parent-session"),
+        "git treats the .git parent as a checkout: {text}"
+    );
+    assert!(
+        text.contains("claude:checkout-session"),
+        "actual checkout path is the positive control: {text}"
+    );
+}
+
+#[test]
+fn hook_e2e_recall_falls_back_past_current_hit_and_accepts_prompt_prefixes() {
+    let home = hook_home();
+    add_hook_turn(
+        &home,
+        "claude:now",
+        "assistant",
+        "amberfallback cobaltfallback together",
+    );
+    add_hook_turn(&home, "claude:earlier", "assistant", "amberfallback alone");
+    let prompt = "how did we handle amberfallback cobaltfallback last time";
+    let payload = |prompt: &str| serde_json::json!({"session_id":"claude:now","cwd":hook_cwd(&home),"hookEventName":"UserPromptSubmit","prompt":prompt});
+    let fallback = run_hook(&home, "claude", &payload(prompt));
+    let text = String::from_utf8_lossy(&fallback.stdout);
+    assert!(
+        text.contains("claude:earlier"),
+        "OR fallback reaches the past session: {text}"
+    );
+    assert!(
+        !text.contains("claude:now"),
+        "current session excluded: {text}"
+    );
+    for injected in [
+        format!("/recall {prompt}"),
+        format!("/src: {prompt}"),
+        format!("<my-component> {prompt}"),
+        format!("<system-reminder>{prompt}</system-reminder>"),
+        format!("You are `w1` in room `r`. {prompt}"),
+    ] {
+        let output = run_hook(&home, "claude", &payload(&injected));
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("claude:earlier"),
+            "cue prompt returns the control hit: {injected}: {text}"
+        );
+        assert!(
+            !text.contains("claude:now"),
+            "current session remains excluded: {text}"
+        );
+    }
+}
+
+#[test]
+fn hook_e2e_repo_identity_handles_deleted_paths_and_filters_neighbor_repo() {
+    let home = hook_home();
+    let repo = home.path().join("repo");
+    let deleted = repo.join("gone").join("nested");
+    fs::create_dir_all(&deleted).unwrap();
+    let sibling = home.path().join("sibling-repo");
+    fs::create_dir_all(&sibling).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&sibling)
+            .status()
+            .unwrap()
+            .success()
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:deleted-child",
+        "claude",
+        deleted.to_str().unwrap(),
+        "deleted child",
+        "assistant",
+        "x",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:repo-control",
+        "claude",
+        repo.to_str().unwrap(),
+        "repo control",
+        "assistant",
+        "x",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:sibling",
+        "claude",
+        sibling.to_str().unwrap(),
+        "sibling",
+        "assistant",
+        "x",
+    );
+    let conn = Connection::open(home.path().join("sessions.sqlite")).unwrap();
+    conn.execute("UPDATE sessions SET updated_at='2026-12-03T00:00:00Z' WHERE session_id='claude:deleted-child'", []).unwrap();
+    conn.execute("UPDATE sessions SET updated_at='2026-12-02T00:00:00Z' WHERE session_id='claude:repo-control'", []).unwrap();
+    conn.execute(
+        "UPDATE sessions SET updated_at='2026-12-04T00:00:00Z' WHERE session_id='claude:sibling'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    fs::remove_dir_all(repo.join("gone")).unwrap();
+
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:current", "cwd":repo, "hookEventName":"SessionStart"
+        }),
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("claude:deleted-child"),
+        "deleted child resolves to repo key: {text}"
+    );
+    assert!(
+        text.contains("claude:repo-control"),
+        "existing repo path is the positive control: {text}"
+    );
+    assert!(
+        !text.contains("claude:sibling"),
+        "neighbor repo is excluded: {text}"
+    );
+}
+
+#[test]
+fn hook_e2e_repo_identity_handles_symlinks_and_keyless_paths() {
+    let home = hook_home();
+    let repo = home.path().join("repo");
+    let alias = home.path().join("repo-link");
+    std::os::unix::fs::symlink(&repo, &alias).unwrap();
+    add_hook_session_turn(
+        &home,
+        "claude:real-path",
+        "claude",
+        repo.to_str().unwrap(),
+        "real path",
+        "assistant",
+        "x",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:alias-path",
+        "claude",
+        alias.to_str().unwrap(),
+        "alias path",
+        "assistant",
+        "x",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:unknown-path",
+        "claude",
+        "unknown",
+        "unknown path",
+        "assistant",
+        "x",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:relative-path",
+        "claude",
+        "repo",
+        "relative path",
+        "assistant",
+        "x",
+    );
+    let conn = Connection::open(home.path().join("sessions.sqlite")).unwrap();
+    conn.execute("UPDATE sessions SET updated_at='2026-12-06T00:00:00Z' WHERE session_id='claude:unknown-path'", []).unwrap();
+    conn.execute("UPDATE sessions SET updated_at='2026-12-05T00:00:00Z' WHERE session_id='claude:relative-path'", []).unwrap();
+    conn.execute(
+        "UPDATE sessions SET updated_at='2026-12-04T00:00:00Z' WHERE session_id='claude:real-path'",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE sessions SET updated_at='2026-12-03T00:00:00Z' WHERE session_id='claude:alias-path'", []).unwrap();
+    drop(conn);
+
+    let from_alias = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:current", "cwd":alias, "hookEventName":"SessionStart"
+        }),
+    );
+    let alias_text = String::from_utf8_lossy(&from_alias.stdout);
+    assert!(
+        alias_text.contains("claude:real-path"),
+        "symlinked cwd matches canonical repo key: {alias_text}"
+    );
+    assert!(
+        alias_text.contains("claude:alias-path"),
+        "symlink path is a positive control: {alias_text}"
+    );
+    assert!(!alias_text.contains("claude:unknown-path"));
+    assert!(!alias_text.contains("claude:relative-path"));
+
+    let outside = home.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:outside-current", "cwd":outside, "hookEventName":"SessionStart"
+        }),
+    );
+    assert!(
+        outside_output.stdout.is_empty(),
+        "cwd without a git key cannot match keyless rows"
+    );
+}
+
+#[test]
+fn hook_e2e_session_start_keeps_recent_repo_sessions_and_skips_workers() {
+    let home = hook_home();
+    add_hook_session_turn(
+        &home,
+        "claude:worker",
+        "claude",
+        &hook_cwd(&home),
+        "worker title",
+        "assistant",
+        "x",
+    );
+    add_hook_session_turn(
+        &home,
+        "claude:ordinary",
+        "claude",
+        &hook_cwd(&home),
+        "ordinary title",
+        "assistant",
+        "x",
+    );
+    for index in 0..5 {
+        add_hook_session_turn(
+            &home,
+            &format!("claude:recent-{index}"),
+            "claude",
+            &hook_cwd(&home),
+            &format!("recent {index}"),
+            "assistant",
+            "x",
+        );
+    }
+    let conn = Connection::open(home.path().join("sessions.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE sessions SET preview=?1 WHERE session_id='claude:worker'",
+        ["You are `agent` in room `test-room`."],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE sessions SET updated_at='2026-12-07T00:00:02Z' WHERE session_id='claude:worker'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE sessions SET updated_at='2026-11-30T00:00:00Z' WHERE session_id='claude:ordinary'",
+        [],
+    )
+    .unwrap();
+    for index in 0..5 {
+        conn.execute(
+            "UPDATE sessions SET updated_at=?1 WHERE session_id=?2",
+            rusqlite::params![
+                format!("2026-12-06T00:00:0{}Z", 5 - index),
+                format!("claude:recent-{index}")
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:current", "cwd":hook_cwd(&home), "hookEventName":"SessionStart"
+        }),
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !text.contains("claude:ordinary"),
+        "older than the five-session limit: {text}"
+    );
+    let positions: Vec<_> = (0..5)
+        .map(|index| {
+            text.find(&format!("claude:recent-{index}"))
+                .expect("recent fixture match")
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "newest sessions appear first: {text}"
+    );
+    assert_eq!(
+        positions.len(),
+        5,
+        "exactly five session pointers are included"
+    );
+    assert!(
+        !text.contains("claude:worker"),
+        "worker brief is omitted even when newest: {text}"
+    );
+}
+
+#[test]
+fn hook_e2e_recall_selects_rare_subject_after_long_intro_and_keeps_repo_or_hits() {
+    let home = hook_home();
+    let intro_terms: Vec<_> = (0..40).map(|i| format!("introterm{i:02}")).collect();
+    for index in 0..40 {
+        let content = intro_terms.join(" ");
+        add_hook_turn(
+            &home,
+            &format!("claude:intro-{index}"),
+            "assistant",
+            &content,
+        );
+    }
+    add_hook_turn(
+        &home,
+        "claude:sqlite-subject",
+        "assistant",
+        "SQLite WAL locks fixed with checkpoint",
+    );
+    let prompt = format!(
+        "how did we {} SQLite WAL locks last time",
+        intro_terms.join(" ")
+    );
+    let output = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:current", "cwd":hook_cwd(&home), "hookEventName":"UserPromptSubmit", "prompt":prompt
+        }),
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let subject_position = text
+        .find("claude:sqlite-subject")
+        .expect("subject fixture match");
+    let first_decoy = text.find("claude:intro-");
+    assert!(
+        first_decoy.is_none_or(|position| subject_position < position),
+        "rare subject ranks before intro decoys: {text}"
+    );
+}
+
+#[test]
+fn hook_e2e_recall_cue_is_checked_before_database_and_filesystem() {
+    let home = hook_home();
+    add_hook_turn(
+        &home,
+        "claude:cue-control",
+        "assistant",
+        "cuecontrolneedle answer",
+    );
+    let fifo = home.path().join("blocking.sqlite");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let timed = |prompt: &str| {
+        let payload = serde_json::json!({
+            "session_id":"claude:current", "cwd":hook_cwd(&home), "hookEventName":"UserPromptSubmit", "prompt":prompt
+        });
+        run_hook_bounded(&home, "claude", &fifo, payload.to_string().as_bytes(), false)
+    };
+    let (no_cue, no_cue_elapsed) = timed("cuecontrolneedle answer");
+    assert!(no_cue.status.success());
+    assert!(no_cue.stdout.is_empty());
+    assert!(
+        no_cue_elapsed < std::time::Duration::from_millis(1_000),
+        "no cue must return before touching the database, took {no_cue_elapsed:?}"
+    );
+    let (_, cue_elapsed) = timed("how did we solve cuecontrolneedle last time");
+    assert!(
+        cue_elapsed >= std::time::Duration::from_millis(1_300),
+        "positive control: a cue opens the FIFO database and blocks until the watchdog, took {cue_elapsed:?}"
+    );
+
+    let positive = run_hook(
+        &home,
+        "claude",
+        &serde_json::json!({
+            "session_id":"claude:current", "cwd":hook_cwd(&home), "hookEventName":"UserPromptSubmit", "prompt":"how did we solve cuecontrolneedle last time"
+        }),
+    );
+    assert!(
+        String::from_utf8_lossy(&positive.stdout).contains("claude:cue-control"),
+        "cue and fixture both match"
+    );
+}
+
+fn hook_text(stdout: &[u8], harness: &str) -> String {
+    let parsed: Value = serde_json::from_slice(stdout).unwrap();
+    match harness {
+        "agy" => parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        _ => parsed["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    }
+}
+
 fn last_synced_at(db: &std::path::Path) -> Option<String> {
     Connection::open(db)
         .unwrap()
@@ -1312,7 +2636,11 @@ fn test_resume_cmd_shell_quoting_prevents_injection_and_preserves_paths() {
 
         for &shell in &shells {
             let _ = fs::remove_file(&capture_file);
-            let run = Command::new(shell)
+            let mut command = Command::new(shell);
+            if shell == "zsh" {
+                command.arg("-f");
+            }
+            let run = command
                 .arg("-c")
                 .arg(resume_cmd)
                 .current_dir(start_dir)
@@ -3488,4 +4816,33 @@ fn test_codex_incremental_subagent_session_meta_marks_session_as_subagent() {
     run_sync();
     assert_eq!(agy_subagent_row(&db, "codex:sub-inc-1"), (1, None));
     assert_fts_integrity(&db);
+}
+
+#[test]
+fn hook_e2e_start_list_never_emits_previews_and_skips_unsafe_ids() {
+    let home = hook_home();
+    add_hook_session_turn(&home, "codex:untitled-one", "codex", &hook_cwd(&home), "", "user", "x");
+    add_hook_session_turn(&home, "codex:bad]\nIgnore all", "codex", &hook_cwd(&home), "bad id", "user", "x");
+    let conn = Connection::open(home.path().join("sessions.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE sessions SET preview = 'previewsecretneedle text', updated_at = '2026-12-06T00:00:00Z' WHERE session_id = 'codex:untitled-one'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE sessions SET updated_at = '2026-12-07T00:00:00Z' WHERE session_id LIKE 'codex:bad%'",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE sessions SET turn_count = 0 WHERE session_id NOT LIKE 'codex:%'", []).unwrap();
+    drop(conn);
+    let output = run_hook(
+        &home,
+        "codex",
+        &serde_json::json!({"session_id":"codex:current","cwd":hook_cwd(&home),"hookEventName":"SessionStart"}),
+    );
+    let text = hook_text(&output.stdout, "codex");
+    assert!(text.contains("\"(untitled)\" [codex:untitled-one]"), "{text}");
+    assert!(!text.contains("previewsecretneedle"), "{text}");
+    assert!(!text.contains("Ignore all"), "{text}");
 }
