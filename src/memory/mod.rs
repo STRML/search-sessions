@@ -95,7 +95,7 @@ pub enum MemoryCommand {
 
 #[derive(Args, Debug)]
 pub struct SyncArgs {
-    /// SQLite database path (default: ~/.cache/search-sessions/sessions.sqlite)
+    /// SQLite database path (default: search-sessions/sessions.sqlite in the platform cache dir, ~/Library/Caches on macOS, ~/.cache on Linux)
     #[arg(long)]
     pub db: Option<PathBuf>,
 

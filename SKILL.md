@@ -12,11 +12,7 @@ Fast CLI to search across all Claude Code and OpenClaw session history, plus Obs
 ## Installation
 
 ```bash
-# Homebrew (macOS/Linux)
-brew install sinzin91/tap/search-sessions
-
-# Cargo (Rust)
-cargo install search-sessions
+cargo install --git https://github.com/STRML/search-sessions --locked
 ```
 
 ## Usage
