@@ -124,7 +124,8 @@ fn init_schema(conn: &Connection, fts_mode: FtsMode, tool_result_cap: usize) -> 
             byte_offset INTEGER NOT NULL,
             last_seq INTEGER NOT NULL,
             skipped INTEGER NOT NULL DEFAULT 0,
-            skip_reason TEXT NOT NULL DEFAULT ''
+            skip_reason TEXT NOT NULL DEFAULT '',
+            needs_full_replace INTEGER NOT NULL DEFAULT 0
         );",
     )
     .map_err(|e| format!("Failed to initialize base tables: {e}"))?;
@@ -136,6 +137,10 @@ fn init_schema(conn: &Connection, fts_mode: FtsMode, tool_result_cap: usize) -> 
     );
     let _ = conn.execute(
         "ALTER TABLE sync_watermarks ADD COLUMN skip_reason TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE sync_watermarks ADD COLUMN needs_full_replace INTEGER NOT NULL DEFAULT 0",
         [],
     );
 

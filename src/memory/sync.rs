@@ -36,6 +36,7 @@ struct Watermark {
     last_seq: i64,
     skipped: bool,
     skip_reason: String,
+    needs_full_replace: bool,
 }
 
 #[derive(Serialize)]
@@ -418,7 +419,7 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
     let mut map = HashMap::new();
     let mut stmt = conn
         .prepare(
-            "SELECT source_path, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason
+            "SELECT source_path, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason, needs_full_replace
              FROM sync_watermarks",
         )
         .map_err(|e| format!("Failed to read sync_watermarks: {e}"))?;
@@ -434,6 +435,7 @@ fn load_watermarks(conn: &Connection) -> Result<HashMap<String, Watermark>, Stri
                     last_seq: r.get(5)?,
                     skipped: r.get::<_, i64>(6).unwrap_or(0) != 0,
                     skip_reason: r.get::<_, String>(7).unwrap_or_default(),
+                    needs_full_replace: r.get::<_, i64>(8).unwrap_or(0) != 0,
                 },
             ))
         })
@@ -551,8 +553,8 @@ fn commit_chunk(
         let mut upsert_wm = tx
             .prepare_cached(
                 "INSERT INTO sync_watermarks (
-                    source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason, needs_full_replace
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
                  ON CONFLICT(source_path) DO UPDATE SET
                     session_id = excluded.session_id,
                     file_size = excluded.file_size,
@@ -560,15 +562,23 @@ fn commit_chunk(
                     byte_offset = excluded.byte_offset,
                     last_seq = excluded.last_seq,
                     skipped = excluded.skipped,
-                    skip_reason = excluded.skip_reason",
+                    skip_reason = excluded.skip_reason,
+                    needs_full_replace = 0",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut mark_needs_full_replace = tx
+            .prepare_cached(
+                "UPDATE sync_watermarks SET needs_full_replace = 1 WHERE source_path = ?1",
             )
             .map_err(|e| e.to_string())?;
 
         for p in patches {
             // If this file previously had a watermark and is being full-replaced (file shrank/rewritten),
-            // refuse destructive replacement when parsed output drops turns due to malformed lines or
-            // an unexpected empty truncation, leaving existing turns and the old watermark intact so
-            // the next sync retries.
+            // refuse destructive replacement when any line failed validation or when an indexed session
+            // unexpectedly yielded 0 turns. Mark needs_full_replace=1 on the existing watermark so that
+            // even if the rewritten file later grows past the old byte_offset, the next sync still
+            // replaces from offset 0 instead of mistaking the rewrite for an append.
             if p.full_replace
                 && let Some(prev_session_id) = had_watermark.get(&p.source_path)
             {
@@ -581,17 +591,19 @@ fn commit_chunk(
                         .map_err(|e| format!("count turns {prev_session_id}: {e}"))?;
                     existing_turns += prev_turns;
                 }
-                if existing_turns > 0
-                    && (p.turns.len() as i64) < existing_turns
-                    && (p.malformed_lines > 0 || (p.turns.is_empty() && p.skip_reason.is_none()))
-                {
+                let has_malformed = p.malformed_lines != 0;
+                let unexpected_empty = p.turns.is_empty() && p.skip_reason.is_none();
+                if existing_turns > 0 && (has_malformed || unexpected_empty) {
                     eprintln!(
-                        "WARN: refusing full replace of {}: parsed {} turns vs {} indexed (malformed_lines={}); preserving indexed turns and watermark",
+                        "WARN: refusing full replace of {}: parsed {} turns vs {} indexed (malformed_lines={}); preserving indexed turns and marking needs_full_replace",
                         p.source_path,
                         p.turns.len(),
                         existing_turns,
                         p.malformed_lines
                     );
+                    mark_needs_full_replace
+                        .execute([&p.source_path])
+                        .map_err(|e| format!("mark needs_full_replace {}: {e}", p.source_path))?;
                     files_refused += 1;
                     continue;
                 }
@@ -871,7 +883,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
             let mtime_ns = mtime_to_ns(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
             let key = item.path.to_string_lossy();
             if let Some(wm) = watermarks.get(key.as_ref()) {
-                if wm.file_size == size && wm.mtime_ns == mtime_ns {
+                if !wm.needs_full_replace && wm.file_size == size && wm.mtime_ns == mtime_ns {
                     return None;
                 }
                 return Some((item, Some(wm)));
@@ -915,6 +927,7 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                 // keep it skipped without parsing appended turns.
                 if let Some(w) = wm
                     && w.skipped
+                    && !w.needs_full_replace
                     && let Ok(meta) = fs::metadata(&item.path)
                     && meta.len() >= w.file_size
                 {
@@ -963,7 +976,13 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                 }
 
                 let (offset, next_seq) = wm
-                    .map(|w| (w.byte_offset, w.last_seq + 1))
+                    .map(|w| {
+                        if w.needs_full_replace {
+                            (0, 0)
+                        } else {
+                            (w.byte_offset, w.last_seq + 1)
+                        }
+                    })
                     .unwrap_or((0, 0));
                 let validate_all_lines = wm.is_some();
                 let mut patch = match item.harness {
@@ -1133,6 +1152,7 @@ mod tests {
             last_seq: 0,
             skipped: false,
             skip_reason: String::new(),
+            needs_full_replace: false,
         }
     }
 

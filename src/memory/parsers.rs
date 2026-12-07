@@ -200,6 +200,11 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+#[inline]
+fn should_full_replace(start_offset: u64, file_size: u64) -> bool {
+    start_offset == 0 || start_offset > file_size
+}
+
 fn parse_jsonl_line(
     line_buf: &[u8],
     ends_with_nl: bool,
@@ -648,7 +653,7 @@ pub fn parse_claude_file(
     let mtime_ns = mtime_to_ns(mtime);
     let fallback_ts = mtime_to_iso(mtime);
 
-    let full_replace = start_offset == 0 || file_size < start_offset;
+    let full_replace = should_full_replace(start_offset, file_size);
     let strict = full_replace && validate_all_lines;
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
@@ -1053,7 +1058,7 @@ pub fn parse_codex_file(
     let mtime_ns = mtime_to_ns(mtime);
     let fallback_ts = mtime_to_iso(mtime);
 
-    let full_replace = start_offset == 0 || file_size < start_offset;
+    let full_replace = should_full_replace(start_offset, file_size);
     let strict = full_replace && validate_all_lines;
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
@@ -1063,6 +1068,7 @@ pub fn parse_codex_file(
     let mut project_path: Option<String> = None;
     let mut git_branch: Option<String> = None;
     let mut is_subagent = false;
+    let mut guardian_skip = false;
     let mut started_at: Option<String> = None;
     let mut updated_at: Option<String> = None;
     let mut preview: Option<String> = None;
@@ -1118,6 +1124,14 @@ pub fn parse_codex_file(
 
         if rec_type == "session_meta" {
             if let Some(p) = record.get("payload") {
+                if let Some(id) = p
+                    .get("id")
+                    .or_else(|| p.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    && !id.is_empty()
+                {
+                    native_id = id.to_string();
+                }
                 // Skip Codex's internal sandbox-approval guardian classifier subagents:
                 // they duplicate the parent rollout wrapped in a safety-review prompt (~45% of Codex files).
                 let is_guardian = p
@@ -1130,29 +1144,35 @@ pub fn parse_codex_file(
                         .and_then(|v| v.as_str())
                         .is_some_and(|s| s == "guardian");
                 if is_guardian {
-                    return Ok(SessionPatch {
-                        session_id: format!("codex:{native_id}"),
-                        harness: Harness::Codex,
-                        profile: profile.to_string(),
-                        project_path: None,
-                        git_branch: None,
-                        title: None,
-                        started_at: None,
-                        updated_at: None,
-                        is_subagent: true,
-                        parent_session_id: None,
-                        preview: None,
-                        source_path: path.to_string_lossy().into_owned(),
-                        resume_cmd: None,
-                        turns: Vec::new(),
-                        new_byte_offset: file_size,
-                        last_seq: -1,
-                        file_size,
-                        mtime_ns,
-                        full_replace: true,
-                        malformed_lines,
-                        skip_reason: Some("codex:guardian_review"),
-                    });
+                    if !strict {
+                        return Ok(SessionPatch {
+                            session_id: format!("codex:{native_id}"),
+                            harness: Harness::Codex,
+                            profile: profile.to_string(),
+                            project_path: None,
+                            git_branch: None,
+                            title: None,
+                            started_at: None,
+                            updated_at: None,
+                            is_subagent: true,
+                            parent_session_id: None,
+                            preview: None,
+                            source_path: path.to_string_lossy().into_owned(),
+                            resume_cmd: None,
+                            turns: Vec::new(),
+                            new_byte_offset: file_size,
+                            last_seq: -1,
+                            file_size,
+                            mtime_ns,
+                            full_replace: true,
+                            malformed_lines,
+                            skip_reason: Some("codex:guardian_review"),
+                        });
+                    }
+                    // In strict resync mode, keep reading to validate the rest of the file before
+                    // allowing a skip classification to replace an existing session.
+                    guardian_skip = true;
+                    continue;
                 }
                 if p.get("source").and_then(|s| s.get("subagent")).is_some()
                     || p.get("thread_source")
@@ -1160,14 +1180,6 @@ pub fn parse_codex_file(
                         .is_some_and(|s| s == "subagent")
                 {
                     is_subagent = true;
-                }
-                if let Some(id) = p
-                    .get("id")
-                    .or_else(|| p.get("session_id"))
-                    .and_then(|v| v.as_str())
-                    && !id.is_empty()
-                {
-                    native_id = id.to_string();
                 }
                 if let Some(cwd) = p.get("cwd").and_then(|v| v.as_str())
                     && !cwd.is_empty()
@@ -1189,6 +1201,10 @@ pub fn parse_codex_file(
                     }
                 }
             }
+            continue;
+        }
+
+        if guardian_skip {
             continue;
         }
 
@@ -1385,6 +1401,32 @@ pub fn parse_codex_file(
         }
     }
 
+    if guardian_skip && malformed_lines == 0 {
+        return Ok(SessionPatch {
+            session_id: format!("codex:{native_id}"),
+            harness: Harness::Codex,
+            profile: profile.to_string(),
+            project_path: None,
+            git_branch: None,
+            title: None,
+            started_at: None,
+            updated_at: None,
+            is_subagent: true,
+            parent_session_id: None,
+            preview: None,
+            source_path: path.to_string_lossy().into_owned(),
+            resume_cmd: None,
+            turns: Vec::new(),
+            new_byte_offset: file_size,
+            last_seq: -1,
+            file_size,
+            mtime_ns,
+            full_replace: true,
+            malformed_lines: 0,
+            skip_reason: Some("codex:guardian_review"),
+        });
+    }
+
     let quoted_id = shell_quote(&native_id);
     let resume = project_path
         .as_deref()
@@ -1545,7 +1587,7 @@ pub fn parse_agy_file(
     let mtime_ns = mtime_to_ns(mtime);
     let fallback_ts = mtime_to_iso(mtime);
 
-    let full_replace = start_offset == 0 || file_size < start_offset;
+    let full_replace = should_full_replace(start_offset, file_size);
     let strict = full_replace && validate_all_lines;
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };
@@ -1860,7 +1902,7 @@ pub fn parse_omp_file(
     let mtime_ns = mtime_to_ns(mtime);
     let fallback_ts = mtime_to_iso(mtime);
 
-    let full_replace = start_offset == 0 || file_size < start_offset;
+    let full_replace = should_full_replace(start_offset, file_size);
     let strict = full_replace && validate_all_lines;
     let seek_pos = if full_replace { 0 } else { start_offset };
     let mut next_seq = if full_replace { 0 } else { start_seq };

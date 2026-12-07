@@ -1971,3 +1971,110 @@ fn test_refuses_full_replace_on_zero_byte_truncation() {
     assert_eq!(sessions_matching(&db, "recovered_after_zero_trunc_9005"), vec!["agy:agy-conv-3"]);
     assert_fts_integrity(&db);
 }
+
+#[test]
+fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+    let db = base.join("round1.sqlite");
+
+    // 1. Single long turn A in agy; 2. Codex session with real turns
+    let agy_logs = base.join(".gemini/antigravity-cli/brain/agy-eq-1/.system_generated/logs");
+    fs::create_dir_all(&agy_logs).unwrap();
+    let agy_file = agy_logs.join("transcript_full.jsonl");
+    let long_a = format!("turn_alpha_unique_1111 {}", "padding ".repeat(80));
+    fs::write(
+        &agy_file,
+        format!("{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T15:00:00Z\",\"content\":\"{long_a}\"}}\n"),
+    )
+    .unwrap();
+
+    let codex_dir = base.join(".codex/sessions/2026/11/21");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_file = codex_dir.join("rollout-2026-11-21T12-00-00-codex-guard-99.jsonl");
+    fs::write(
+        &codex_file,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-guard-99\",\"cwd\":\"/Users/test/codexapp\",\"timestamp\":\"2026-11-21T12:00:00Z\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"codex_original_preserved_2222\"}]}}\n",
+            "{\"timestamp\":\"2026-11-21T12:00:04Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"codex_original_reply_3333 with extra length so shrink triggers cleanly\"}]}}\n"
+        ),
+    )
+    .unwrap();
+
+    let list_path = base.join("files.tsv");
+    fs::write(
+        &list_path,
+        format!(
+            "agy\tantigravity-cli\t{}\ncodex\t.codex\t{}\n",
+            agy_file.display(),
+            codex_file.display()
+        ),
+    )
+    .unwrap();
+
+    let run_sync = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_path.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let j0 = run_sync();
+    assert_eq!(j0["files_synced"], 2);
+    assert_eq!(j0["files_errored"], 0);
+    let agy_orig_size = fs::metadata(&agy_file).unwrap().len();
+
+    // Case A (equal turn count + malformed line): shrink agy_file to 1 valid turn B + truncated turn A.
+    fs::write(
+        &agy_file,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T16:00:00Z\",\"content\":\"turn_beta_partial_4444\"}\n{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"truncated",
+    )
+    .unwrap();
+    assert!(fs::metadata(&agy_file).unwrap().len() < agy_orig_size);
+
+    // Case B (guardian_review header + trailing malformed line): must NOT skip-wipe indexed Codex turns.
+    fs::write(
+        &codex_file,
+        "{\"timestamp\":\"2026-11-21T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-guard-99\",\"thread_source\":\"guardian_review\"}}\n{{{broken_trailing_line\n",
+    )
+    .unwrap();
+
+    let j1 = run_sync();
+    assert_eq!(j1["files_errored"], 2, "both malformed replacements must be refused");
+    assert_eq!(j1["files_synced"], 0);
+    assert_eq!(j1["files_skipped_noise"], 0);
+    assert_eq!(sessions_matching(&db, "turn_alpha_unique_1111"), vec!["agy:agy-eq-1"]);
+    assert!(sessions_matching(&db, "turn_beta_partial_4444").is_empty());
+    assert_eq!(sessions_matching(&db, "codex_original_preserved_2222"), vec!["codex:codex-guard-99"]);
+    assert_fts_integrity(&db);
+
+    // Case C (refused replacement later rewritten LARGER than original byte_offset):
+    // must still full-replace from byte 0 (not seek to old offset as an append!).
+    let bigger_rewrite = format!(
+        "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-22T17:00:00Z\",\"content\":\"rewritten_head_token_5555 {}\"}}\n{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-22T17:00:01Z\",\"content\":\"rewritten_tail_token_6666\"}}\n",
+        "filler ".repeat(140)
+    );
+    fs::write(&agy_file, &bigger_rewrite).unwrap();
+    assert!(fs::metadata(&agy_file).unwrap().len() > agy_orig_size);
+
+    let j2 = run_sync();
+    assert_eq!(j2["files_synced"], 1);
+    assert_eq!(j2["files_errored"], 1, "codex is still malformed and refused");
+    assert!(sessions_matching(&db, "turn_alpha_unique_1111").is_empty(), "old turn A must be replaced");
+    assert_eq!(sessions_matching(&db, "rewritten_head_token_5555"), vec!["agy:agy-eq-1"], "new turn before old byte_offset must be indexed");
+    assert_eq!(sessions_matching(&db, "rewritten_tail_token_6666"), vec!["agy:agy-eq-1"]);
+    assert_eq!(turn_count_for(&db, "agy:agy-eq-1"), 2);
+    assert_fts_integrity(&db);
+}
