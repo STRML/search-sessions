@@ -1044,6 +1044,39 @@ fn codex_session_id_from_filename(path: &Path) -> String {
     stem.to_string()
 }
 
+fn codex_guardian_patch(
+    path: &Path,
+    profile: &str,
+    file_size: u64,
+    mtime_ns: i64,
+    malformed_lines: usize,
+) -> SessionPatch {
+    let id = codex_session_id_from_filename(path);
+    SessionPatch {
+        session_id: format!("codex:{id}"),
+        harness: Harness::Codex,
+        profile: profile.to_string(),
+        project_path: None,
+        git_branch: None,
+        title: None,
+        started_at: None,
+        updated_at: None,
+        is_subagent: true,
+        parent_session_id: None,
+        preview: None,
+        source_path: path.to_string_lossy().into_owned(),
+        resume_cmd: None,
+        turns: Vec::new(),
+        new_byte_offset: file_size,
+        last_seq: -1,
+        file_size,
+        mtime_ns,
+        full_replace: true,
+        malformed_lines,
+        skip_reason: Some("codex:guardian_review"),
+    }
+}
+
 pub fn parse_codex_file(
     path: &Path,
     profile: &str,
@@ -1064,8 +1097,7 @@ pub fn parse_codex_file(
     let mut next_seq = if full_replace { 0 } else { start_seq };
     let mut malformed_lines = 0usize;
 
-    let filename_id = codex_session_id_from_filename(path);
-    let mut native_id = filename_id.clone();
+    let mut native_id = codex_session_id_from_filename(path);
     let mut project_path: Option<String> = None;
     let mut git_branch: Option<String> = None;
     let mut is_subagent = false;
@@ -1136,36 +1168,23 @@ pub fn parse_codex_file(
                         .and_then(|sa| sa.get("other"))
                         .and_then(|v| v.as_str())
                         .is_some_and(|s| s == "guardian");
-                if full_replace && is_guardian {
+                if is_guardian {
+                    if !full_replace {
+                        continue;
+                    }
                     if validate_all_lines {
                         // In strict resync mode, keep reading to validate the rest of the file before
                         // allowing a skip classification to replace an existing session.
                         guardian_skip = true;
                         continue;
                     }
-                    return Ok(SessionPatch {
-                        session_id: format!("codex:{filename_id}"),
-                        harness: Harness::Codex,
-                        profile: profile.to_string(),
-                        project_path: None,
-                        git_branch: None,
-                        title: None,
-                        started_at: None,
-                        updated_at: None,
-                        is_subagent: true,
-                        parent_session_id: None,
-                        preview: None,
-                        source_path: path.to_string_lossy().into_owned(),
-                        resume_cmd: None,
-                        turns: Vec::new(),
-                        new_byte_offset: file_size,
-                        last_seq: -1,
+                    return Ok(codex_guardian_patch(
+                        path,
+                        profile,
                         file_size,
                         mtime_ns,
-                        full_replace: true,
                         malformed_lines,
-                        skip_reason: Some("codex:guardian_review"),
-                    });
+                    ));
                 }
                 if p.get("source").and_then(|s| s.get("subagent")).is_some()
                     || p.get("thread_source")
@@ -1403,29 +1422,13 @@ pub fn parse_codex_file(
     }
 
     if guardian_skip && malformed_lines == 0 {
-        return Ok(SessionPatch {
-            session_id: format!("codex:{filename_id}"),
-            harness: Harness::Codex,
-            profile: profile.to_string(),
-            project_path: None,
-            git_branch: None,
-            title: None,
-            started_at: None,
-            updated_at: None,
-            is_subagent: true,
-            parent_session_id: None,
-            preview: None,
-            source_path: path.to_string_lossy().into_owned(),
-            resume_cmd: None,
-            turns: Vec::new(),
-            new_byte_offset: file_size,
-            last_seq: -1,
+        return Ok(codex_guardian_patch(
+            path,
+            profile,
             file_size,
             mtime_ns,
-            full_replace: true,
-            malformed_lines: 0,
-            skip_reason: Some("codex:guardian_review"),
-        });
+            0,
+        ));
     }
 
     let quoted_id = shell_quote(&native_id);

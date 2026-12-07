@@ -573,24 +573,25 @@ fn commit_chunk(
             )
             .map_err(|e| e.to_string())?;
 
+        let mut count_other_wm_owners = tx
+            .prepare_cached(
+                "SELECT COUNT(*) FROM sync_watermarks WHERE session_id = ?1 AND source_path != ?2",
+            )
+            .map_err(|e| e.to_string())?;
+
         for p in patches {
+            let mut target_session_id = p.session_id.as_str();
             // If this file previously had a watermark and is being full-replaced (file shrank/rewritten),
             // refuse destructive replacement when any line failed validation or when an indexed session
-            // unexpectedly yielded 0 turns. Mark needs_full_replace=1 on the existing watermark so that
-            // even if the rewritten file later grows past the old byte_offset, the next sync still
-            // replaces from offset 0 instead of mistaking the rewrite for an append.
+            // unexpectedly yielded 0 turns. Only ever delete turns under the file's own previous
+            // session_id (and only when no other watermark owns it) so a rewritten or skipped file
+            // can never erase a different session.
             if p.full_replace
                 && let Some(prev_session_id) = had_watermark.get(&p.source_path)
             {
-                let mut existing_turns: i64 = count_session_turns
-                    .query_row([&p.session_id], |r| r.get(0))
-                    .map_err(|e| format!("count turns {}: {e}", p.session_id))?;
-                if prev_session_id != &p.session_id {
-                    let prev_turns: i64 = count_session_turns
-                        .query_row([prev_session_id], |r| r.get(0))
-                        .map_err(|e| format!("count turns {prev_session_id}: {e}"))?;
-                    existing_turns += prev_turns;
-                }
+                let existing_turns: i64 = count_session_turns
+                    .query_row([prev_session_id], |r| r.get(0))
+                    .map_err(|e| format!("count turns {prev_session_id}: {e}"))?;
                 let has_malformed = p.malformed_lines != 0;
                 let unexpected_empty = p.turns.is_empty() && p.skip_reason.is_none();
                 if existing_turns > 0 && (has_malformed || unexpected_empty) {
@@ -607,7 +608,15 @@ fn commit_chunk(
                     files_refused += 1;
                     continue;
                 }
-                delete_session_turns(&tx, &p.session_id, fts_mode)?;
+                let other_owners: i64 = count_other_wm_owners
+                    .query_row(params![prev_session_id, &p.source_path], |r| r.get(0))
+                    .map_err(|e| format!("count watermark owners {prev_session_id}: {e}"))?;
+                if other_owners == 0 {
+                    delete_session_turns(&tx, prev_session_id, fts_mode)?;
+                }
+                if p.skip_reason.is_some() {
+                    target_session_id = prev_session_id.as_str();
+                }
             }
 
             if !p.turns.is_empty() {
@@ -694,7 +703,7 @@ fn commit_chunk(
                 .execute(params![
                     p.source_path,
                     p.harness.as_str(),
-                    p.session_id,
+                    target_session_id,
                     p.file_size as i64,
                     p.mtime_ns,
                     p.new_byte_offset as i64,
@@ -1024,10 +1033,12 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                     ),
                 }?;
 
+                if let Some(w) = wm
+                    && (item.harness == Harness::Agy || !patch.full_replace)
+                {
+                    patch.session_id.clone_from(&w.session_id);
+                }
                 if item.harness == Harness::Agy {
-                    if let Some(w) = wm {
-                        patch.session_id.clone_from(&w.session_id);
-                    }
                     if let Some(parent_conv_id) = agy_summaries
                         .get(&item.config_dir)
                         .and_then(|m| m.get(&item.native_hint))

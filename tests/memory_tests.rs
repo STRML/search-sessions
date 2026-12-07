@@ -2147,4 +2147,82 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
     assert_eq!(jb1["files_errored"], 0);
     assert_eq!(sessions_matching(&db, "session_b_protected_7777"), vec!["codex:codex-session-b"]);
     assert_fts_integrity(&db);
+
+    // Case F (guardian shrink on file whose filename matches another session A must delete only its
+    // own previous session B, never session A) and Case G (appending a guardian session_meta with
+    // another session's payload.id + a valid message must keep routing turns to the file's own id).
+    let codex_day2 = base.join(".codex/sessions/2026/11/22");
+    fs::create_dir_all(&codex_day2).unwrap();
+    let file_a = codex_dir.join("rollout-2026-11-21T13-00-00-shared-fname-a.jsonl");
+    let file_b_same_fname = codex_day2.join("rollout-2026-11-22T13-00-00-shared-fname-a.jsonl");
+    fs::write(
+        &file_a,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T13:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"shared-fname-a\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-21T13:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"session_a_filename_owner_8881\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &file_b_same_fname,
+        concat!(
+            "{\"timestamp\":\"2026-11-22T13:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"distinct-meta-b\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-22T13:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"session_b_meta_owner_8882 extra length so shrink works cleanly\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let list_fg = base.join("files_fg.tsv");
+    fs::write(
+        &list_fg,
+        format!(
+            "codex\t.codex\t{}\ncodex\t.codex\t{}\n",
+            file_a.display(),
+            file_b_same_fname.display()
+        ),
+    )
+    .unwrap();
+    let run_fg = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_fg.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync fg failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let jfg0 = run_fg();
+    assert_eq!(jfg0["files_synced"], 2);
+    assert_eq!(sessions_matching(&db, "session_a_filename_owner_8881"), vec!["codex:shared-fname-a"]);
+    assert_eq!(sessions_matching(&db, "session_b_meta_owner_8882"), vec!["codex:distinct-meta-b"]);
+
+    // Shrink file_b_same_fname to a valid guardian record, and append a guardian meta with
+    // payload.id = "other-hijack-id" + a valid message to file_a.
+    fs::write(
+        &file_b_same_fname,
+        "{\"timestamp\":\"2026-11-22T13:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"distinct-meta-b\",\"thread_source\":\"guardian_review\"}}\n",
+    )
+    .unwrap();
+    {
+        let mut f = OpenOptions::new().append(true).open(&file_a).unwrap();
+        writeln!(
+            f,
+            "{{\"timestamp\":\"2026-11-21T13:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"other-hijack-id\",\"thread_source\":\"guardian_review\"}}}}\n{{\"timestamp\":\"2026-11-21T13:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"appended_stays_on_a_8883\"}}]}}}}"
+        )
+        .unwrap();
+    }
+
+    let jfg1 = run_fg();
+    assert_eq!(jfg1["files_errored"], 0);
+    assert_eq!(sessions_matching(&db, "session_a_filename_owner_8881"), vec!["codex:shared-fname-a"]);
+    assert_eq!(sessions_matching(&db, "appended_stays_on_a_8883"), vec!["codex:shared-fname-a"]);
+    assert!(sessions_matching(&db, "session_b_meta_owner_8882").is_empty());
+    assert_fts_integrity(&db);
 }
