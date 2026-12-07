@@ -811,41 +811,104 @@ fn test_file_list_agy_profile_without_dot_uses_its_launcher() {
     assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(
         agy_rows(&db),
-        vec![row("agy:sigint:conv-9", "agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-9")]
+        vec![row("agy:sigint:conv-9", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-9")]
     );
 }
 
+fn sessions_matching(db: &std::path::Path, needle: &str) -> Vec<String> {
+    let conn = Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT t.session_id FROM turns_fts JOIN turns t ON t.id = turns_fts.rowid WHERE turns_fts MATCH ?1 ORDER BY 1")
+        .unwrap();
+    stmt.query_map([needle], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+fn sync_agy(home: &std::path::Path, db: &std::path::Path) {
+    let out = Command::new(bin())
+        .env("HOME", home)
+        .args(["sync", "--db", db.to_str().unwrap(), "--harness", "agy", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn legacy_rekey(db: &std::path::Path, from: &str, to: &str, resume: &str) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute("UPDATE OR IGNORE turns SET session_id = ?2 WHERE session_id = ?1", [from, to]).unwrap();
+    conn.execute("DELETE FROM turns WHERE session_id = ?1", [from]).unwrap();
+    conn.execute("UPDATE sync_watermarks SET session_id = ?2 WHERE session_id = ?1", [from, to]).unwrap();
+    let taken: i64 = conn.query_row("SELECT COUNT(*) FROM sessions WHERE session_id = ?1", [to], |r| r.get(0)).unwrap();
+    if taken > 0 {
+        conn.execute("DELETE FROM sessions WHERE session_id = ?1", [from]).unwrap();
+    } else {
+        conn.execute(
+            "UPDATE sessions SET session_id = ?2, profile = 'antigravity-cli', resume_cmd = ?3 WHERE session_id = ?1",
+            [from, to, resume],
+        )
+        .unwrap();
+    }
+}
+
 #[test]
-fn test_agy_session_whose_id_changed_waits_for_rebuild() {
+fn test_agy_session_indexed_under_old_id_is_rekeyed_by_sync() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
     write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-7", "/Users/test/kevin", "renamed_needle");
-    let transcript = home.join(".agy-sigint/.gemini/antigravity-cli/brain/conv-7/.system_generated/logs/transcript_full.jsonl");
+    let db = home.join("idx.sqlite");
+    let new_row = row("agy:sigint:conv-7", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-7");
+
+    sync_agy(home, &db);
+    assert_eq!(agy_rows(&db), vec![new_row.clone()]);
+    legacy_rekey(&db, "agy:sigint:conv-7", "agy:conv-7", "cd /Users/test/kevin && agy --conversation conv-7");
+
+    sync_agy(home, &db);
+    assert_eq!(agy_rows(&db), vec![new_row]);
+    assert_eq!(sessions_matching(&db, "renamed_needle"), vec!["agy:sigint:conv-7"]);
+}
+
+#[test]
+fn test_rekey_leaves_a_shared_old_id_to_its_other_file() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(home, ".gemini/antigravity-cli", "conv-7", "/Users/test/main", "default_needle");
+    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-7", "/Users/test/kevin", "sigint_needle");
+    let db = home.join("idx.sqlite");
+
+    sync_agy(home, &db);
+    legacy_rekey(&db, "agy:sigint:conv-7", "agy:conv-7", "");
+    assert!(sessions_matching(&db, "sigint_needle").is_empty(), "legacy collision lost these turns");
+
+    sync_agy(home, &db);
+    assert_eq!(
+        agy_rows(&db),
+        vec![
+            row("agy:conv-7", "antigravity-cli", "/Users/test/main", "cd /Users/test/main && agy --conversation conv-7"),
+            row("agy:sigint:conv-7", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-7"),
+        ]
+    );
+    assert_eq!(sessions_matching(&db, "default_needle"), vec!["agy:conv-7"]);
+    assert_eq!(sessions_matching(&db, "sigint_needle"), vec!["agy:sigint:conv-7"]);
+}
+
+#[test]
+fn test_file_list_label_cannot_override_agy_profile_from_path() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    write_agy_profile(home, ".agy-sigint/.gemini/antigravity-cli", "conv-8", "/Users/test/kevin", "label_needle");
+    let transcript = home.join(".agy-sigint/.gemini/antigravity-cli/brain/conv-8/.system_generated/logs/transcript_full.jsonl");
     let list = home.join("files.tsv");
     fs::write(&list, format!("agy\tantigravity-cli\t{}\n", transcript.display())).unwrap();
     let db = home.join("idx.sqlite");
-    let sync = |extra: &[&str]| {
-        let out = Command::new(bin())
-            .env("HOME", home)
-            .args(["sync", "--db", db.to_str().unwrap(), "--json"])
-            .args(extra)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    };
-    let old_row = row("agy:conv-7", "antigravity-cli", "/Users/test/kevin", "cd /Users/test/kevin && agy --conversation conv-7");
 
-    sync(&["--file-list", list.to_str().unwrap()]);
-    assert_eq!(agy_rows(&db), vec![old_row.clone()]);
-
-    let stderr = sync(&["--harness", "agy"]);
-    assert!(stderr.contains("sync --rebuild"), "no rebuild hint: {stderr}");
-    assert_eq!(agy_rows(&db), vec![old_row], "an id change must not touch the indexed rows");
-
-    sync(&["--harness", "agy", "--rebuild"]);
+    let out = Command::new(bin())
+        .env("HOME", home)
+        .args(["sync", "--db", db.to_str().unwrap(), "--json", "--file-list", list.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+    sync_agy(home, &db);
     assert_eq!(
         agy_rows(&db),
-        vec![row("agy:sigint:conv-7", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-7")]
+        vec![row("agy:sigint:conv-8", ".agy-sigint", "/Users/test/kevin", "cd /Users/test/kevin && agy-sigint --conversation conv-8")]
     );
 }
