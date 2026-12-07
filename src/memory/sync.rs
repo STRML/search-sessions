@@ -356,9 +356,7 @@ fn resolve_agy_parent_session_id(
             &nominal,
             default_dir_probe.as_ref(),
         );
-        if collision_state.owners.contains_key(&fallback)
-            || (owned_by_other && !collision_state.collided.contains(&nominal))
-        {
+        if collision_state.owners.contains_key(&fallback) || owned_by_other {
             return fallback;
         }
     }
@@ -602,9 +600,11 @@ fn find_agy_same_dir_sibling<'a>(
             continue;
         };
         let same_session = sib_wm.session_id == target_session_id;
+        let same_default_fallback = agy_isolated_launcher(&item.profile).is_none()
+            && sib_wm.session_id == agy_default_fallback_session_id(&item.native_hint);
         let collided_legacy = collision_state.collided.contains(&sib_wm.session_id)
             && agy_legacy_conv_id(&sib_wm.session_id) == Some(item.native_hint.as_str());
-        if !same_session && !collided_legacy {
+        if !(same_session || same_default_fallback || collided_legacy) {
             continue;
         }
         let replace = best
@@ -1205,37 +1205,53 @@ fn commit_chunk(
                 .map_err(|e| format!("upsert watermark {}: {e}", p.source_path))?;
 
             if p.harness == Harness::Agy {
-                if let Some(prev) = prev {
+                if let Some(prev_wm) = prev {
                     if is_same_dir_upgrade {
                         delete_watermark
-                            .execute([&prev.source_path])
+                            .execute([&prev_wm.source_path])
                             .map_err(|e| {
-                                format!("delete superseded watermark {}: {e}", prev.source_path)
+                                format!("delete superseded watermark {}: {e}", prev_wm.source_path)
                             })?;
                     }
-                    if prev.session_id != target_wm_session_id {
+                    if prev_wm.session_id != target_wm_session_id {
                         if !p.turns.is_empty() {
-                            moved_agy_sessions.push((
+                            let move_entry = (
                                 p.profile.clone(),
-                                prev.session_id.clone(),
+                                prev_wm.session_id.clone(),
                                 target_wm_session_id.clone(),
-                            ));
+                            );
+                            if !moved_agy_sessions.contains(&move_entry) {
+                                moved_agy_sessions.push(move_entry);
+                            }
                         }
-                        if collided_agy_sessions.contains(&prev.session_id)
+                        if collided_agy_sessions.contains(&prev_wm.session_id)
                             && (!p.turns.is_empty() || p.skip_reason.is_some())
                         {
                             let remaining: i64 = count_all_watermarks
-                                .query_row([&prev.session_id], |r| r.get(0))
+                                .query_row([&prev_wm.session_id], |r| r.get(0))
                                 .map_err(|e| e.to_string())?;
                             if remaining == 0 {
-                                delete_session_turns(&tx, &prev.session_id, fts_mode)?;
+                                delete_session_turns(&tx, &prev_wm.session_id, fts_mode)?;
                                 delete_session_row
-                                    .execute([&prev.session_id])
+                                    .execute([&prev_wm.session_id])
                                     .map_err(|e| {
-                                        format!("delete orphaned session {}: {e}", prev.session_id)
+                                        format!("delete orphaned session {}: {e}", prev_wm.session_id)
                                     })?;
                             }
                         }
+                    }
+                }
+                if !p.turns.is_empty()
+                    && agy_isolated_launcher(&p.profile).is_none()
+                    && let Some(conv_id) = target_wm_session_id.strip_prefix("agy:.default:")
+                {
+                    let fallback_entry = (
+                        p.profile.clone(),
+                        format!("agy:{conv_id}"),
+                        target_wm_session_id.clone(),
+                    );
+                    if !moved_agy_sessions.contains(&fallback_entry) {
+                        moved_agy_sessions.push(fallback_entry);
                     }
                 }
             }
@@ -1634,6 +1650,11 @@ fn run_sync_inner(args: SyncArgs) -> Result<SyncSummary, String> {
                         } else {
                             patch.session_id.clone_from(&w.session_id);
                         }
+                    } else if let Some((_, sw)) = sibling_wm
+                        && agy_isolated_launcher(&item.profile).is_none()
+                        && sw.session_id == agy_default_fallback_session_id(&item.native_hint)
+                    {
+                        patch.session_id.clone_from(&sw.session_id);
                     } else if agy_isolated_launcher(&item.profile).is_none()
                         && agy_session_claimed_by_other_dir(
                             &agy_collision.owners,

@@ -2999,3 +2999,133 @@ fn test_legacy_agy_id_collided_two_isolated_profiles_cleans_up_shared_session() 
     assert_eq!(turn_count_for(&db, "agy:conv-2"), 0, "orphaned legacy session turns must be deleted");
     assert_fts_integrity(&db);
 }
+
+#[test]
+fn test_default_child_routes_and_repairs_to_fallback_parent_and_upgrades_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let default_base = ".gemini/antigravity-cli";
+    let sigint_base = ".agy-sigint/.gemini/antigravity-cli";
+    let work_base = ".agy-work/.gemini/antigravity-cli";
+    let db = home.join("idx.sqlite");
+
+    // 1. Two isolated profiles collided on `agy:parent-multi`; add new default parent + child in same sync.
+    write_agy_conv(home, sigint_base, "parent-multi", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_pm_needle");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:parent-multi", "agy:parent-multi");
+
+    write_agy_conv(home, work_base, "parent-multi", "transcript_full.jsonl", "/Users/test/work", "", "work_pm_needle");
+    let work_pm = home.join(work_base).join("brain/parent-multi/.system_generated/logs/transcript_full.jsonl");
+    seed_shared_agy_watermark(&db, &work_pm, "agy:parent-multi");
+
+    write_agy_conv(home, default_base, "parent-multi", "transcript_full.jsonl", "/Users/test/main", "", "default_pm_needle");
+    write_agy_conv(
+        home,
+        default_base,
+        "child-multi",
+        "transcript_full.jsonl",
+        "/Users/test/main",
+        "parent-multi",
+        "default_cm_needle",
+    );
+    sync_agy(home, &db);
+
+    assert_eq!(
+        agy_subagent_row(&db, "agy:child-multi"),
+        (1, Some("agy:.default:parent-multi".to_string())),
+        "new default child must resolve to agy:.default:parent-multi even when isolated profiles collided on agy:parent-multi"
+    );
+    assert_eq!(sessions_matching(&db, "default_pm_needle"), vec!["agy:.default:parent-multi"]);
+    assert_eq!(sessions_matching(&db, "sigint_pm_needle"), vec!["agy:sigint:parent-multi"]);
+    assert_eq!(sessions_matching(&db, "work_pm_needle"), vec!["agy:work:parent-multi"]);
+    assert_eq!(turn_count_for(&db, "agy:parent-multi"), 0);
+
+    // 2. Existing unchanged default child indexed under old `agy:parent-late` is repaired when new default parent gets fallback ID.
+    write_agy_conv(home, sigint_base, "parent-late", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_pl_needle");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:parent-late", "agy:parent-late");
+
+    write_agy_conv(
+        home,
+        default_base,
+        "child-late-def",
+        "transcript_full.jsonl",
+        "/Users/test/main",
+        "parent-late",
+        "default_cl_needle",
+    );
+    sync_agy(home, &db);
+    // Simulate pre-fix persisted child pointing at isolated profile's `agy:parent-late`
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE sessions SET parent_session_id = 'agy:parent-late' WHERE session_id = 'agy:child-late-def'",
+            [],
+        )
+        .unwrap();
+    }
+    write_agy_conv(home, default_base, "parent-late", "transcript_full.jsonl", "/Users/test/main", "", "default_pl_needle");
+    sync_agy(home, &db);
+
+    assert_eq!(sessions_matching(&db, "default_pl_needle"), vec!["agy:.default:parent-late"]);
+    assert_eq!(
+        agy_subagent_row(&db, "agy:child-late-def"),
+        (1, Some("agy:.default:parent-late".to_string())),
+        "unchanged default child must be repaired to agy:.default:parent-late when new default parent takes fallback ID"
+    );
+
+    // 3. Default compact transcript retaining `agy:.default:conv-upg` upgrades to `transcript_full.jsonl`
+    // without duplicating under `agy:conv-upg` after `agy:conv-upg` becomes free.
+    write_agy_conv(home, sigint_base, "conv-upg", "transcript_full.jsonl", "/Users/test/kevin", "", "sigint_upg_needle");
+    sync_agy(home, &db);
+    index_under_legacy_id(&db, "agy:sigint:conv-upg", "agy:conv-upg");
+
+    write_agy_conv(
+        home,
+        default_base,
+        "conv-upg",
+        "transcript.jsonl",
+        "/Users/test/main",
+        "",
+        "default_upg_compact_needle",
+    );
+    sync_agy(home, &db);
+    assert_eq!(sessions_matching(&db, "default_upg_compact_needle"), vec!["agy:.default:conv-upg"]);
+
+    // Free `agy:conv-upg` by removing isolated profile's file and DB rows
+    fs::remove_dir_all(home.join(sigint_base).join("brain/conv-upg")).unwrap();
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM sync_watermarks WHERE session_id = 'agy:conv-upg'", []).unwrap();
+        conn.execute("DELETE FROM sessions WHERE session_id = 'agy:conv-upg'", []).unwrap();
+        conn.execute("DELETE FROM turns WHERE session_id = 'agy:conv-upg'", []).unwrap();
+    }
+
+    // Now full transcript appears in default profile's same conversation directory
+    let upg_full = home
+        .join(default_base)
+        .join("brain/conv-upg/.system_generated/logs/transcript_full.jsonl");
+    fs::write(
+        &upg_full,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-03T13:00:00Z\",\"content\":\"<USER_REQUEST>\\ndefault_upg_full_needle\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    sync_agy(home, &db);
+
+    assert_eq!(sessions_matching(&db, "default_upg_full_needle"), vec!["agy:.default:conv-upg"]);
+    assert!(sessions_matching(&db, "default_upg_compact_needle").is_empty());
+    let conn = Connection::open(&db).unwrap();
+    let dup_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sessions WHERE session_id = 'agy:conv-upg'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dup_count, 0, "transcript upgrade must not create duplicate agy:conv-upg session");
+    let upg_wms: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sync_watermarks WHERE session_id IN ('agy:conv-upg', 'agy:.default:conv-upg')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(upg_wms, 1, "superseded compact watermark must be deleted");
+    assert_fts_integrity(&db);
+}
