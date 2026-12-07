@@ -1325,13 +1325,13 @@ fn hook_e2e_bad_input_missing_db_locked_db_and_watchdog_fail_open() {
         "lock took {elapsed:?}"
     );
 
-    let (held, elapsed) = run_hook_bounded(&home, "claude", &db, b"", true);
+    let (held, elapsed) = run_hook_bounded(&home, "claude", &db, b"", true, Some(300));
     assert!(held.status.success());
     assert!(held.stdout.is_empty(), "fail-open prints nothing");
     assert!(
-        elapsed >= std::time::Duration::from_millis(1_400)
-            && elapsed < std::time::Duration::from_millis(1_700),
-        "held stdin must end at the 1.5 s watchdog, ended after {elapsed:?}"
+        elapsed >= std::time::Duration::from_millis(250)
+            && elapsed < std::time::Duration::from_millis(750),
+        "held stdin must end at the 300 ms watchdog, ended after {elapsed:?}"
     );
 }
 
@@ -1378,10 +1378,15 @@ fn run_hook_bounded(
     db: &Path,
     payload: &[u8],
     keep_stdin_open: bool,
+    budget_ms: Option<u64>,
 ) -> (std::process::Output, std::time::Duration) {
     use std::io::Read;
-    let mut child = Command::new(bin())
-        .args(["hook", harness, "--db", db.to_str().unwrap()])
+    let mut cmd = Command::new(bin());
+    cmd.args(["hook", harness, "--db", db.to_str().unwrap()]);
+    if let Some(ms) = budget_ms {
+        cmd.args(["--budget-ms", &ms.to_string()]);
+    }
+    let mut child = cmd
         .env("HOME", home.path())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2340,19 +2345,21 @@ fn hook_e2e_recall_cue_is_checked_before_database_and_filesystem() {
             &fifo,
             payload.to_string().as_bytes(),
             false,
+            Some(300),
         )
     };
     let (no_cue, no_cue_elapsed) = timed("cuecontrolneedle answer");
     assert!(no_cue.status.success());
     assert!(no_cue.stdout.is_empty());
     assert!(
-        no_cue_elapsed < std::time::Duration::from_millis(1_000),
+        no_cue_elapsed < std::time::Duration::from_millis(250),
         "no cue must return before touching the database, took {no_cue_elapsed:?}"
     );
     let (_, cue_elapsed) = timed("how did we solve cuecontrolneedle last time");
     assert!(
-        cue_elapsed >= std::time::Duration::from_millis(1_300),
-        "positive control: a cue opens the FIFO database and blocks until the watchdog, took {cue_elapsed:?}"
+        cue_elapsed >= std::time::Duration::from_millis(250)
+            && cue_elapsed < std::time::Duration::from_millis(750),
+        "positive control: a cue opens the FIFO database and blocks until the 300 ms watchdog, took {cue_elapsed:?}"
     );
 
     let positive = run_hook(
@@ -5679,4 +5686,99 @@ fn hook_e2e_start_list_never_emits_previews_and_skips_unsafe_ids() {
     );
     assert!(!text.contains("previewsecretneedle"), "{text}");
     assert!(!text.contains("Ignore all"), "{text}");
+}
+
+#[test]
+fn hook_e2e_session_start_prefers_titled_sessions_over_untitled_codex_runs() {
+    let home = hook_home();
+    let cwd = hook_cwd(&home);
+    for index in 0..5 {
+        add_hook_session_turn(
+            &home,
+            &format!("codex:untitled-{index}"),
+            "codex",
+            &cwd,
+            "",
+            "assistant",
+            "x",
+        );
+    }
+    for index in 0..5 {
+        add_hook_session_turn(
+            &home,
+            &format!("claude:titled-{index}"),
+            "claude",
+            &cwd,
+            &format!("Interactive session {index}"),
+            "assistant",
+            "x",
+        );
+    }
+    let conn = Connection::open(home.path().join("sessions.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE sessions SET turn_count = 0 WHERE session_id NOT LIKE 'codex:untitled-%' AND session_id NOT LIKE 'claude:titled-%'",
+        [],
+    )
+    .unwrap();
+    for index in 0..5 {
+        conn.execute(
+            "UPDATE sessions SET updated_at=?1 WHERE session_id=?2",
+            rusqlite::params![
+                format!("2026-12-07T00:00:0{}Z", 5 - index),
+                format!("codex:untitled-{index}")
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE sessions SET updated_at=?1 WHERE session_id=?2",
+            rusqlite::params![
+                format!("2026-12-06T00:00:0{}Z", 5 - index),
+                format!("claude:titled-{index}")
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let output = run_hook(
+        &home,
+        "codex",
+        &serde_json::json!({
+            "session_id":"codex:current", "cwd":cwd, "hookEventName":"SessionStart"
+        }),
+    );
+    let text = hook_text(&output.stdout, "codex");
+    for index in 0..5 {
+        assert!(
+            text.contains(&format!("claude:titled-{index}")),
+            "titled session {index} should fill start list: {text}"
+        );
+        assert!(
+            !text.contains(&format!("codex:untitled-{index}")),
+            "untitled codex run {index} should be dropped when titled sessions exist: {text}"
+        );
+    }
+
+    let conn = Connection::open(home.path().join("sessions.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE sessions SET turn_count = 0 WHERE session_id LIKE 'claude:titled-%'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let fallback = run_hook(
+        &home,
+        "codex",
+        &serde_json::json!({
+            "session_id":"codex:current", "cwd":cwd, "hookEventName":"SessionStart"
+        }),
+    );
+    let fallback_text = hook_text(&fallback.stdout, "codex");
+    for index in 0..5 {
+        assert!(
+            fallback_text.contains(&format!("codex:untitled-{index}")),
+            "untitled session {index} should appear as fallback when no titled sessions exist: {fallback_text}"
+        );
+    }
 }

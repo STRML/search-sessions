@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, params};
@@ -12,6 +13,10 @@ use super::{FtsMode, HookArgs, HookHarness};
 
 const HOOK_BUDGET: Duration = Duration::from_millis(1_500);
 const SESSION_START_BUDGET: Duration = Duration::from_millis(1_000);
+static SESSION_START_BUDGET_MS: AtomicU64 = AtomicU64::new(1_000);
+const GATE_RUNNING: u8 = 0;
+const GATE_WRITING: u8 = 1;
+const GATE_EXPIRED: u8 = 2;
 const OUTPUT_LIMIT: usize = 1_200;
 const POINTER_LIMIT: usize = 5;
 const RECALL_LIMIT: usize = 3;
@@ -129,12 +134,61 @@ struct Pointer {
     repo_match: bool,
 }
 
+#[derive(Clone, Default)]
+struct WatchdogGate {
+    state: Arc<AtomicU8>,
+}
+
+impl WatchdogGate {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(GATE_RUNNING)),
+        }
+    }
+
+    fn try_begin_write(&self) -> bool {
+        self.state
+            .compare_exchange(
+                GATE_RUNNING,
+                GATE_WRITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn try_expire(&self) -> bool {
+        self.state
+            .compare_exchange(
+                GATE_RUNNING,
+                GATE_EXPIRED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
 pub fn run(args: HookArgs) {
+    let started = Instant::now();
+    let budget = args
+        .budget_ms
+        .map(|ms| Duration::from_millis(ms.max(1)))
+        .unwrap_or(HOOK_BUDGET);
+    let session_start_budget = SESSION_START_BUDGET.min(budget);
+    SESSION_START_BUDGET_MS.store(
+        session_start_budget.as_millis().max(1) as u64,
+        Ordering::Relaxed,
+    );
+    let gate = WatchdogGate::new();
+    let watchdog_gate = gate.clone();
     if std::thread::Builder::new()
         .name("search-sessions-hook-watchdog".to_string())
-        .spawn(|| {
-            std::thread::sleep(HOOK_BUDGET);
-            std::process::exit(0);
+        .spawn(move || {
+            std::thread::sleep(budget);
+            if watchdog_gate.try_expire() {
+                std::process::exit(0);
+            }
         })
         .is_err()
     {
@@ -153,7 +207,7 @@ pub fn run(args: HookArgs) {
     {
         return;
     }
-    let Ok(raw) = rx.recv_timeout(HOOK_BUDGET) else {
+    let Ok(raw) = rx.recv_timeout(budget.saturating_sub(started.elapsed())) else {
         return;
     };
     let Ok(payload) = serde_json::from_slice::<Value>(&raw) else {
@@ -177,13 +231,37 @@ pub fn run(args: HookArgs) {
     let Ok(conn) = open_hook_db(&path, recall_prompt) else {
         return;
     };
-    let started = Instant::now();
-    conn.progress_handler(1_000, Some(move || started.elapsed() >= HOOK_BUDGET));
+    conn.progress_handler(1_000, Some(move || started.elapsed() >= budget));
     let Ok(Some(text)) = build_output(&conn, &payload, &session_id, action) else {
         return;
     };
-    if let Ok(serialized) = serde_json::to_vec(&make_output(args.harness, &event, &text)) {
-        let _ = io::stdout().write_all(&serialized);
+    let Ok(serialized) = serde_json::to_vec(&make_output(args.harness, &event, &text)) else {
+        return;
+    };
+    if started.elapsed() < budget && gate.try_begin_write() {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(&serialized);
+        let _ = stdout.flush();
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_budget_and_gate_transitions() {
+        assert_eq!(HOOK_BUDGET, Duration::from_millis(1_500));
+
+        let gate_writing = WatchdogGate::new();
+        assert!(gate_writing.try_begin_write());
+        assert!(!gate_writing.try_expire());
+        assert!(!gate_writing.try_begin_write());
+
+        let gate_expired = WatchdogGate::new();
+        assert!(gate_expired.try_expire());
+        assert!(!gate_expired.try_begin_write());
+        assert!(!gate_expired.try_expire());
     }
 }
 
@@ -454,15 +532,18 @@ fn recent_sessions(
         return Ok(Vec::new());
     };
     let started = Instant::now();
+    let budget = Duration::from_millis(SESSION_START_BUDGET_MS.load(Ordering::Relaxed));
     let sql = "SELECT session_id, harness, project_path, title, preview, updated_at
          FROM sessions
          WHERE turn_count >= 10 AND is_subagent = 0
          ORDER BY updated_at DESC";
     let mut stmt = conn.prepare(sql).map_err(|error| error.to_string())?;
     let mut rows = stmt.query([]).map_err(|error| error.to_string())?;
-    let mut pointers = Vec::new();
+    let mut titled = Vec::with_capacity(POINTER_LIMIT);
+    let mut untitled = Vec::with_capacity(POINTER_LIMIT);
+    let mut repo_matches: HashMap<String, bool> = HashMap::new();
     while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-        if started.elapsed() >= SESSION_START_BUDGET {
+        if started.elapsed() >= budget {
             break;
         }
         let session_id = row.get::<_, String>(0).map_err(|error| error.to_string())?;
@@ -477,23 +558,42 @@ fn recent_sessions(
         if !is_plain_session_id(&session_id) {
             continue;
         }
-        let title = display_title(&title);
-        if !same_repo_path(&project_path, Some(current_key)) {
+        let is_titled = !title.trim().is_empty();
+        if !is_titled && untitled.len() >= POINTER_LIMIT {
             continue;
         }
-        pointers.push(Pointer {
+        let is_match = if let Some(&cached) = repo_matches.get(&project_path) {
+            cached
+        } else {
+            let matched = same_repo_path(&project_path, Some(current_key));
+            repo_matches.insert(project_path.clone(), matched);
+            matched
+        };
+        if !is_match {
+            continue;
+        }
+        let pointer = Pointer {
             session_id,
             harness,
-            title,
+            title: display_title(&title),
             updated_at,
             score: 0.0,
             repo_match: true,
-        });
-        if pointers.len() >= POINTER_LIMIT {
-            break;
+        };
+        if is_titled {
+            titled.push(pointer);
+            if titled.len() >= POINTER_LIMIT {
+                break;
+            }
+        } else {
+            untitled.push(pointer);
         }
     }
-    Ok(pointers)
+    if titled.is_empty() {
+        Ok(untitled)
+    } else {
+        Ok(titled)
+    }
 }
 
 fn display_title(title: &str) -> String {
