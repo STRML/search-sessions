@@ -71,6 +71,44 @@ pub fn open_read(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+fn ensure_watermark_columns(conn: &Connection) -> Result<(), String> {
+    let mut existing = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(sync_watermarks)")
+            .map_err(|e| format!("Failed to inspect sync_watermarks columns: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("Failed to read sync_watermarks columns: {e}"))?;
+        for col in rows {
+            existing.insert(col.map_err(|e| e.to_string())?);
+        }
+    }
+    for (col, ddl) in [
+        (
+            "skipped",
+            "ALTER TABLE sync_watermarks ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "skip_reason",
+            "ALTER TABLE sync_watermarks ADD COLUMN skip_reason TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "needs_full_replace",
+            "ALTER TABLE sync_watermarks ADD COLUMN needs_full_replace INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !existing.contains(col) {
+            if let Err(e) = conn.execute(ddl, []) {
+                if !e.to_string().contains("duplicate column name") {
+                    return Err(format!("Failed to add sync_watermarks.{col}: {e}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn init_schema(conn: &Connection, fts_mode: FtsMode, tool_result_cap: usize) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (
@@ -131,18 +169,7 @@ fn init_schema(conn: &Connection, fts_mode: FtsMode, tool_result_cap: usize) -> 
     .map_err(|e| format!("Failed to initialize base tables: {e}"))?;
 
     // Ensure newer watermark columns exist on pre-existing DBs
-    let _ = conn.execute(
-        "ALTER TABLE sync_watermarks ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE sync_watermarks ADD COLUMN skip_reason TEXT NOT NULL DEFAULT ''",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE sync_watermarks ADD COLUMN needs_full_replace INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
+    ensure_watermark_columns(conn)?;
 
     // Check existing fts_mode metadata if DB already initialized
     let existing_mode: Option<String> = conn
@@ -1530,6 +1557,7 @@ pub fn run_prune(args: PruneArgs) -> Result<(), String> {
              PRAGMA busy_timeout = 10000;",
         )
         .map_err(|e| format!("Failed to configure SQLite pragmas: {e}"))?;
+        ensure_watermark_columns(&c)?;
         c
     };
 

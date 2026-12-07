@@ -2482,4 +2482,41 @@ fn test_skipped_empty_and_partial_tail_shrink_invariants() {
         .unwrap();
     assert_eq!(resume_after, "cd '/Users/test/codexapp' && codex resume 'orig-id-9205'");
     assert_fts_integrity(&db);
+
+    // R6 P1: Prune must succeed on a pre-migration DB lacking sync_watermarks.needs_full_replace.
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE sync_watermarks RENAME TO sync_watermarks_new;
+             CREATE TABLE sync_watermarks (
+                 source_path TEXT PRIMARY KEY,
+                 harness TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 file_size INTEGER NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 byte_offset INTEGER NOT NULL,
+                 last_seq INTEGER NOT NULL,
+                 skipped INTEGER NOT NULL DEFAULT 0,
+                 skip_reason TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO sync_watermarks
+             SELECT source_path, harness, session_id, file_size, mtime_ns, byte_offset, last_seq, skipped, skip_reason
+             FROM sync_watermarks_new;
+             DROP TABLE sync_watermarks_new;
+             UPDATE sessions SET preview = 'Adversarial review' WHERE session_id = 'codex:orig-id-9205';",
+        )
+        .unwrap();
+    }
+    let prune_legacy = Command::new(bin())
+        .args(["prune", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        prune_legacy.status.success(),
+        "prune failed on pre-migration DB: {}",
+        String::from_utf8_lossy(&prune_legacy.stderr)
+    );
+    let prune_j: Value = serde_json::from_slice(&prune_legacy.stdout).unwrap();
+    assert_eq!(prune_j["sessions_pruned"], 1);
+    assert_fts_integrity(&db);
 }
