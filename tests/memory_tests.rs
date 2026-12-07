@@ -2077,4 +2077,74 @@ fn test_refuses_malformed_equal_turn_count_guardian_and_replaces_when_grown() {
     assert_eq!(sessions_matching(&db, "rewritten_tail_token_6666"), vec!["agy:agy-eq-1"]);
     assert_eq!(turn_count_for(&db, "agy:agy-eq-1"), 2);
     assert_fts_integrity(&db);
+
+    // Case D (appending a guardian_review record + malformed line to an already-indexed Codex file
+    // must NOT trigger a destructive full_replace skip), and Case E (shrinking a separate guardian
+    // file whose payload.id matches another indexed session B must keep filename-derived id G and
+    // never delete session B's turns).
+    let codex_b = codex_dir.join("rollout-2026-11-21T12-10-00-codex-session-b.jsonl");
+    let codex_g = codex_dir.join("rollout-2026-11-21T12-11-00-codex-guardian-g.jsonl");
+    fs::write(
+        &codex_b,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T12:10:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session-b\",\"cwd\":\"/Users/test/codexapp\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:10:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"session_b_protected_7777\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &codex_g,
+        concat!(
+            "{\"timestamp\":\"2026-11-21T12:11:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session-b\",\"thread_source\":\"guardian_review\"}}\n",
+            "{\"timestamp\":\"2026-11-21T12:11:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"guardian extra line for shrink\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let list_bg = base.join("files_bg.tsv");
+    fs::write(
+        &list_bg,
+        format!("codex\t.codex\t{}\ncodex\t.codex\t{}\n", codex_b.display(), codex_g.display()),
+    )
+    .unwrap();
+    let run_bg = || -> Value {
+        let out = Command::new(bin())
+            .args([
+                "sync",
+                "--db",
+                db.to_str().unwrap(),
+                "--file-list",
+                list_bg.to_str().unwrap(),
+                "--fts-mode",
+                "weighted",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sync bg failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let jb0 = run_bg();
+    assert_eq!(jb0["files_synced"], 1);
+    assert_eq!(jb0["files_skipped_noise"], 1);
+    assert_eq!(sessions_matching(&db, "session_b_protected_7777"), vec!["codex:codex-session-b"]);
+
+    // Append a guardian session_meta + malformed line to codex_b, and shrink codex_g to valid guardian line
+    {
+        let mut f = OpenOptions::new().append(true).open(&codex_b).unwrap();
+        writeln!(
+            f,
+            "{{\"timestamp\":\"2026-11-21T12:12:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-session-b\",\"thread_source\":\"guardian_review\"}}}}\n{{{{broken_after_append"
+        )
+        .unwrap();
+    }
+    fs::write(
+        &codex_g,
+        "{\"timestamp\":\"2026-11-21T12:11:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session-b\",\"thread_source\":\"guardian_review\"}}\n",
+    )
+    .unwrap();
+
+    let jb1 = run_bg();
+    assert_eq!(jb1["files_errored"], 0);
+    assert_eq!(sessions_matching(&db, "session_b_protected_7777"), vec!["codex:codex-session-b"]);
+    assert_fts_integrity(&db);
 }
