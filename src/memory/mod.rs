@@ -112,6 +112,9 @@ pub struct HookArgs {
     /// SQLite database path
     #[arg(long)]
     pub db: Option<PathBuf>,
+
+    #[arg(long, hide = true)]
+    pub budget_ms: Option<u64>,
 }
 
 #[derive(Args, Debug)]
