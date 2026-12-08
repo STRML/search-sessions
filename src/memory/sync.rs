@@ -56,7 +56,7 @@ struct SyncSummary {
     db_size_bytes: u64,
 }
 
-fn codex_config_dirs() -> Vec<PathBuf> {
+pub(crate) fn codex_config_dirs() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
@@ -76,7 +76,7 @@ fn codex_config_dirs() -> Vec<PathBuf> {
 }
 
 /// The default agy profile plus every isolated `~/.agy-<name>` home (e.g. `~/.agy-sigint`).
-fn agy_base_dirs() -> Vec<(String, PathBuf)> {
+pub(crate) fn agy_base_dirs() -> Vec<(String, PathBuf)> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
@@ -101,7 +101,7 @@ fn agy_base_dirs() -> Vec<(String, PathBuf)> {
     roots
 }
 
-fn omp_session_roots() -> Vec<(String, PathBuf)> {
+pub(crate) fn omp_session_roots() -> Vec<(String, PathBuf)> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
@@ -124,7 +124,7 @@ fn omp_session_roots() -> Vec<(String, PathBuf)> {
     roots
 }
 
-fn walk_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn walk_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

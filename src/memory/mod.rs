@@ -1,6 +1,7 @@
 pub mod db;
 pub mod hook;
 pub mod parsers;
+pub mod speed;
 pub mod sync;
 
 use std::path::PathBuf;
@@ -92,6 +93,8 @@ pub enum MemoryCommand {
     Sql(SqlArgs),
     /// Show index statistics (counts, sizes, FTS mode)
     Stats(StatsArgs),
+    /// Show a terminal dashboard of model decode speed (tok/s) and TTFT across harnesses
+    Speed(SpeedArgs),
     /// Prune already-indexed skill/hook/heartbeat boilerplate and noise sessions in-place
     Prune(PruneArgs),
 }
@@ -357,6 +360,68 @@ pub struct StatsArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SpeedSort {
+    Decode,
+    Steps,
+    Ttft,
+    Recent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Args, Debug)]
+pub struct SpeedArgs {
+    /// SQLite database path
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Filter by harness (can be repeated, e.g. --harness agy --harness claude)
+    #[arg(long, value_enum)]
+    pub harness: Vec<Harness>,
+
+    /// Filter models matching this case-insensitive substring
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Start of window (e.g. "14d", "30d", "7 days ago", "2026-12-01", "all") [default: 14d]
+    #[arg(long)]
+    pub since: Option<String>,
+
+    /// End of window (exclusive, e.g. "today", "2026-12-08")
+    #[arg(long)]
+    pub until: Option<String>,
+
+    /// Show day-by-day breakdown table (auto-enabled when --model matches 1 model)
+    #[arg(long)]
+    pub daily: bool,
+
+    /// Sort order for the leaderboard
+    #[arg(long, value_enum, default_value_t = SpeedSort::Decode)]
+    pub sort: SpeedSort,
+
+    /// Minimum measured steps required to display a model in the leaderboard
+    #[arg(long, default_value_t = 5)]
+    pub min_steps: usize,
+
+    /// Color output mode
+    #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+    pub color: ColorMode,
+
+    /// Skip incremental telemetry scan before rendering
+    #[arg(long)]
+    pub no_sync: bool,
+
+    /// Output structured JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Args, Debug)]
 pub struct PruneArgs {
     /// SQLite database path
@@ -384,6 +449,7 @@ pub fn dispatch(cmd: MemoryCommand) -> Result<(), String> {
         MemoryCommand::Read(args) => db::run_read(args),
         MemoryCommand::Sql(args) => db::run_sql(args),
         MemoryCommand::Stats(args) => db::run_stats(args),
+        MemoryCommand::Speed(args) => speed::run_speed(args),
         MemoryCommand::Prune(args) => db::run_prune(args),
     }
 }
