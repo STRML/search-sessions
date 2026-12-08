@@ -5961,6 +5961,45 @@ fn hook_e2e_recall_keeps_rare_subject_before_trailing_generic_words() {
         multi_stdout.contains("claude:target-starvation"),
         "multi-term subject match must not be dropped by solo rarest-term tier: {multi_stdout}"
     );
+
+    // 6-term prompt: a session matching all 3 earlier terms must beat 3 sessions matching 1 tail term each.
+    let six_home = hook_home();
+    let six_cwd = hook_cwd(&six_home);
+    add_hook_session_turn(
+        &six_home,
+        "claude:six-subject",
+        "claude",
+        &six_cwd,
+        "Six-term subject",
+        "assistant",
+        "earlyone earlytwo earlythree resolved cleanly",
+    );
+    for (idx, word) in ["tailone", "tailtwo", "tailthree"].iter().enumerate() {
+        add_hook_session_turn(
+            &six_home,
+            &format!("claude:six-tail-{idx}"),
+            "claude",
+            &six_cwd,
+            "Tail hit",
+            "assistant",
+            word,
+        );
+    }
+    let six_out = run_hook(
+        &six_home,
+        "claude",
+        &serde_json::json!({
+            "session_id": "claude:current",
+            "cwd": six_cwd,
+            "hookEventName": "UserPromptSubmit",
+            "prompt": "how did we earlyone earlytwo earlythree tailone tailtwo tailthree last time"
+        }),
+    );
+    let six_stdout = String::from_utf8_lossy(&six_out.stdout);
+    assert!(
+        six_stdout.contains("claude:six-subject"),
+        "3-term subject match in a 6-term prompt must not be skipped: {six_stdout}"
+    );
 }
 
 #[test]

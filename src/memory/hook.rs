@@ -13,7 +13,7 @@ use super::{FtsMode, HookArgs, HookHarness};
 
 const HOOK_BUDGET: Duration = Duration::from_millis(1_500);
 const SESSION_START_BUDGET: Duration = Duration::from_millis(1_000);
-const WRITE_GRACE: Duration = Duration::from_millis(50);
+const SOFT_DEADLINE_HEADROOM: Duration = Duration::from_millis(50);
 const STATE_RUNNING: u8 = 0;
 const STATE_WRITING: u8 = 1;
 const STATE_DONE: u8 = 2;
@@ -209,13 +209,6 @@ pub fn run(args: HookArgs) {
             {
                 std::process::exit(0);
             }
-            let deadline = Instant::now() + WRITE_GRACE;
-            while watchdog_state.load(Ordering::Acquire) == STATE_WRITING {
-                if Instant::now() >= deadline {
-                    std::process::exit(0);
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
         })
         .is_err()
     {
@@ -362,8 +355,11 @@ fn build_output(
 
     match action {
         HookAction::SessionStart => {
-            let soft_deadline =
-                SESSION_START_BUDGET.min(budget.saturating_sub(WRITE_GRACE).max(budget * 2 / 3));
+            let soft_deadline = SESSION_START_BUDGET.min(
+                budget
+                    .saturating_sub(SOFT_DEADLINE_HEADROOM)
+                    .max(budget * 2 / 3),
+            );
             let pointers = recent_sessions(
                 conn,
                 current_key.as_ref(),
@@ -433,7 +429,7 @@ fn recall_output(
 ) -> Result<Option<String>, String> {
     const ANCHOR_TERMS: usize = 3;
 
-    let terms = recall_terms(conn)?;
+    let (terms, truncated) = recall_terms(conn)?;
     if terms.is_empty() {
         return Ok(None);
     }
@@ -445,10 +441,10 @@ fn recall_output(
             .join(" OR ")
     };
 
-    let anchor_end = if terms.len() <= 5 {
-        terms.len()
+    let anchor_end = if truncated {
+        terms.len().min(ANCHOR_TERMS)
     } else {
-        ANCHOR_TERMS
+        terms.len()
     };
     let mut tiers: Vec<&[SelectedTerm]> = vec![&terms[..anchor_end]];
     if anchor_end < terms.len() {
@@ -459,13 +455,14 @@ fn recall_output(
     let mut other_hits = Vec::new();
     let mut seen = HashSet::new();
     let mut repo_cache = HashMap::new();
-    for tier in tiers {
+    for (tier_idx, tier) in tiers.into_iter().enumerate() {
         let query = or_query(tier);
-        let pointers = rows_to_pointers(
-            search_hook_rows(conn, &query, current_id)?,
-            current_key,
-            &mut repo_cache,
-        );
+        let rows = match search_hook_rows(conn, &query, current_id) {
+            Ok(rows) => rows,
+            Err(_) if tier_idx > 0 => break,
+            Err(error) => return Err(error),
+        };
+        let pointers = rows_to_pointers(rows, current_key, &mut repo_cache);
         for pointer in pointers {
             if !seen.insert(pointer.session_id.clone()) {
                 continue;
@@ -494,21 +491,19 @@ fn recall_output(
 
     if terms.len() >= 2 && terms[0].doc < terms[1].doc {
         let rare_query = or_query(&terms[..1]);
-        let rare_hits = rows_to_pointers(
-            search_hook_rows(conn, &rare_query, current_id)?,
-            current_key,
-            &mut repo_cache,
-        );
-        let top_ids: HashSet<_> = pointers.iter().map(|p| p.session_id.as_str()).collect();
-        let has_rare = rare_hits
-            .iter()
-            .any(|hit| top_ids.contains(hit.session_id.as_str()));
-        if !has_rare
-            && let Some(best_rare) = rare_hits.into_iter().next()
-            && (best_rare.repo_match || pointers.iter().all(|p| !p.repo_match))
-        {
-            pointers.insert(0, best_rare);
-            pointers.truncate(RECALL_LIMIT);
+        if let Ok(rare_rows) = search_hook_rows(conn, &rare_query, current_id) {
+            let rare_hits = rows_to_pointers(rare_rows, current_key, &mut repo_cache);
+            let top_ids: HashSet<_> = pointers.iter().map(|p| p.session_id.as_str()).collect();
+            let has_rare = rare_hits
+                .iter()
+                .any(|hit| top_ids.contains(hit.session_id.as_str()));
+            if !has_rare
+                && let Some(best_rare) = rare_hits.into_iter().next()
+                && (best_rare.repo_match || pointers.iter().all(|p| !p.repo_match))
+            {
+                pointers.insert(0, best_rare);
+                pointers.truncate(RECALL_LIMIT);
+            }
         }
     }
 
@@ -594,7 +589,7 @@ fn query_terms(prompt: &str) -> Vec<String> {
     reversed
 }
 
-fn recall_terms(conn: &Connection) -> Result<Vec<SelectedTerm>, String> {
+fn recall_terms(conn: &Connection) -> Result<(Vec<SelectedTerm>, bool), String> {
     const MAX_RECALL_TERMS: usize = 8;
 
     struct RecallCandidate {
@@ -646,6 +641,7 @@ fn recall_terms(conn: &Connection) -> Result<Vec<SelectedTerm>, String> {
             .then_with(|| left.normalized.cmp(&right.normalized))
     });
 
+    let truncated = candidates.len() > MAX_RECALL_TERMS;
     let mut terms = Vec::new();
     let mut postings = 0;
     for candidate in candidates {
@@ -661,7 +657,7 @@ fn recall_terms(conn: &Connection) -> Result<Vec<SelectedTerm>, String> {
             doc: candidate.doc,
         });
     }
-    Ok(terms)
+    Ok((terms, truncated))
 }
 
 fn quote_fts_term(term: &str) -> String {
@@ -992,10 +988,9 @@ fn redact(input: &str, long_runs: bool) -> String {
             let start = offset + found;
             let boundary = has_prefix_boundary(lower.as_bytes(), start);
             let mut end = token_end(&output, start);
-            let prefix_matches = if !boundary {
-                false
-            } else if matches!(prefix, "hf_" | "npm_") {
-                if &output[start..start + prefix.len()] == prefix {
+            let exact_prefix = &output[start..start + prefix.len()];
+            let prefix_matches = if matches!(prefix, "hf_" | "npm_") {
+                if boundary && exact_prefix == prefix {
                     let suffix_start = start + prefix.len();
                     let run_len = output.as_bytes()[suffix_start..]
                         .iter()
@@ -1017,10 +1012,15 @@ fn redact(input: &str, long_runs: bool) -> String {
                 let suffix = trimmed.get(prefix.len()..).unwrap_or_default();
                 if suffix.is_empty() {
                     false
+                } else if prefix == "sk-" {
+                    boundary && suffix.len() >= 8
                 } else if prefix == "eyj" {
-                    trimmed.contains('.') || trimmed.len() >= 12
-                } else if matches!(prefix, "akia" | "aiza") {
-                    trimmed.len() >= 12
+                    (boundary || exact_prefix == "eyJ")
+                        && (trimmed.contains('.') || trimmed.len() >= 12)
+                } else if prefix == "akia" {
+                    (boundary || exact_prefix == "AKIA") && trimmed.len() >= 12
+                } else if prefix == "aiza" {
+                    (boundary || exact_prefix == "AIza") && trimmed.len() >= 12
                 } else {
                     suffix.len() >= 8
                 }
@@ -1095,7 +1095,7 @@ fn redact(input: &str, long_runs: bool) -> String {
                     let matches_scheme = match scheme {
                         "bearer" => !inner.is_empty(),
                         "basic" => looks_credential_like(inner) || is_basic_auth_base64(inner),
-                        _ => (quoted && !inner.is_empty()) || looks_credential_like(inner),
+                        _ => !inner.is_empty() && (quoted || !is_non_secret_token_word(inner)),
                     };
                     if matches_scheme {
                         ranges.push((raw_start, value_end));
@@ -1206,6 +1206,76 @@ fn token_end(input: &str, start: usize) -> usize {
 }
 
 const TRIM_PUNCT: [char; 9] = ['.', ',', ';', ':', ')', ']', '"', '\'', '`'];
+
+const NON_SECRET_TOKEN_WORDS: &[&str] = &[
+    "a",
+    "an",
+    "and",
+    "are",
+    "auth",
+    "boundaries",
+    "boundary",
+    "bucket",
+    "budget",
+    "bug",
+    "cache",
+    "check",
+    "checks",
+    "config",
+    "cost",
+    "count",
+    "detection",
+    "endpoint",
+    "error",
+    "exchange",
+    "expiration",
+    "expiry",
+    "fix",
+    "flow",
+    "for",
+    "format",
+    "from",
+    "handling",
+    "header",
+    "in",
+    "is",
+    "limit",
+    "limits",
+    "marker",
+    "markers",
+    "not",
+    "of",
+    "on",
+    "or",
+    "parser",
+    "parsing",
+    "prefix",
+    "prefixes",
+    "rate",
+    "rate-limit",
+    "redaction",
+    "refresh",
+    "revocation",
+    "rotation",
+    "scope",
+    "scopes",
+    "setup",
+    "storage",
+    "store",
+    "test",
+    "tests",
+    "the",
+    "to",
+    "usage",
+    "validation",
+    "window",
+    "with",
+];
+
+fn is_non_secret_token_word(value: &str) -> bool {
+    let trimmed = value.trim_end_matches(TRIM_PUNCT).to_ascii_lowercase();
+    NON_SECRET_TOKEN_WORDS.contains(&trimmed.as_str())
+}
 
 fn has_prefix_boundary(bytes: &[u8], start: usize) -> bool {
     start == 0
@@ -1577,6 +1647,11 @@ mod tests {
             "Deploy with token supersecretkey now"
         ));
         assert!(super::has_credential_marker("token deadbeefcafe"));
+        assert!(super::has_credential_marker("Use token swordfish"));
+        assert!(super::has_credential_marker(&format!(
+            "?id=1{}",
+            ["AK", "IAIOSFODNN7EXAMPLE"].concat()
+        )));
     }
 
     #[test]
