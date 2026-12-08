@@ -33,7 +33,7 @@ Started as a fork of [sinzin91/search-sessions](https://github.com/sinzin91/sear
 Run `search-sessions speed` to compare real decode speed, TTFT, and 14-day trends across every model and harness you actually use:
 
 <p align="center">
-  <img src="assets/speed-dashboard.png" alt="search-sessions speed terminal dashboard showing per-model tok/s bars, deltas, TTFT, and 14-day sparklines across agy, claude, omp, and codex" width="820">
+  <img src="assets/speed-dashboard.jpg" alt="search-sessions speed terminal dashboard showing per-model tok/s bars, deltas, TTFT, and 14-day sparklines across agy, claude, omp, and codex" width="820">
 </p>
 
 What it measures:
