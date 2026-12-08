@@ -6420,11 +6420,17 @@ fn hook_e2e_watchdog_exits_even_when_stdout_pipe_is_full() {
                 &format!("claude:long-{idx}"),
                 "claude",
                 &cwd,
-                &format!("Long title {idx} {}", "x".repeat(65)),
+                &format!("Long title {idx} {}", "word ".repeat(15)),
                 "assistant",
                 "x",
             );
         }
+        let control = run_hook(&home, "claude", &payload);
+        assert!(
+            control.stdout.len() > 600,
+            "unblocked response must exceed 600 bytes to exercise partial-pipe guard, got {}",
+            control.stdout.len()
+        );
         let (mut p_reader, mut p_writer) = std::io::pipe().unwrap();
         let prefill_len = 65_536 - 600;
         p_writer.write_all(&vec![b'P'; prefill_len]).unwrap();

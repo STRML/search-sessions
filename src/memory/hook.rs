@@ -140,10 +140,10 @@ fn stdout_pipe_has_space(needed: usize) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let Ok(dup) = io::stdout().as_fd().try_clone_to_owned() else {
-        return true;
+        return false;
     };
     let Ok(meta) = std::fs::File::from(dup).metadata() else {
-        return true;
+        return false;
     };
     if !meta.file_type().is_fifo() {
         return true;
@@ -262,6 +262,7 @@ pub fn run(args: HookArgs) {
     let Ok(Some(text)) = build_output(&conn, &payload, &session_id, action, started, budget) else {
         return;
     };
+    drop(conn);
     let Ok(serialized) = serde_json::to_vec(&make_output(args.harness, &event, &text)) else {
         return;
     };
