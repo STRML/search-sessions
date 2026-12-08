@@ -1395,6 +1395,33 @@ fn compute_context_ttft(samples: &[&ModelSample]) -> Vec<ContextTtftBucket> {
     out
 }
 
+/// Sort key that groups variants of the same base model across effort levels
+/// (e.g. `gemini-4-neon-medium` and `gemini-4-neon-high`, or `claude-sonnet-5-5`
+/// and `claude-sonnet-5-5-high`).
+fn model_sort_key(model: &str) -> (String, bool, u8, String) {
+    let lower = model.to_lowercase();
+    let (without_effort, effort_rank) = if let Some(stem) = lower.strip_suffix("-minimal") {
+        (stem, 1u8)
+    } else if let Some(stem) = lower.strip_suffix("-low") {
+        (stem, 2u8)
+    } else if let Some(stem) = lower.strip_suffix("-medium") {
+        (stem, 3u8)
+    } else if let Some(stem) = lower.strip_suffix("-xhigh") {
+        (stem, 5u8)
+    } else if let Some(stem) = lower.strip_suffix("-high") {
+        (stem, 4u8)
+    } else if let Some(stem) = lower.strip_suffix("-max") {
+        (stem, 6u8)
+    } else {
+        (lower.as_str(), 0u8)
+    };
+    let (base, is_tiered) = match without_effort.strip_suffix("-tiered") {
+        Some(stem) => (stem, true),
+        None => (without_effort, false),
+    };
+    (base.to_string(), is_tiered, effort_rank, lower)
+}
+
 fn summarize_models(
     samples: &[ModelSample],
     min_steps: usize,
@@ -1500,6 +1527,11 @@ fn summarize_models(
             let ra = a.latest_decode_tok_s.unwrap_or(a.overall.decode_tok_s);
             let rb = b.latest_decode_tok_s.unwrap_or(b.overall.decode_tok_s);
             rb.total_cmp(&ra)
+        }),
+        SpeedSort::Model => summaries.sort_by(|a, b| {
+            model_sort_key(&a.model)
+                .cmp(&model_sort_key(&b.model))
+                .then_with(|| a.harness.cmp(&b.harness))
         }),
         SpeedSort::Steps => summaries.sort_by(|a, b| b.overall.steps.cmp(&a.overall.steps)),
         SpeedSort::Ttft => summaries.sort_by(|a, b| {
@@ -2063,9 +2095,15 @@ fn render_dashboard(
         out.push_str(&format!("{}\n", callouts.join(&pal.slate("   ·   "))));
     }
 
-    // Daily drill-down (explicit --daily OR single-model match)
+    // Daily drill-down (explicit --daily OR single-model match), grouped by base model + effort
     if show_daily || summaries.len() == 1 {
-        for s in summaries {
+        let mut daily_order: Vec<&ModelSummary> = summaries.iter().collect();
+        daily_order.sort_by(|a, b| {
+            model_sort_key(&a.model)
+                .cmp(&model_sort_key(&b.model))
+                .then_with(|| a.harness.cmp(&b.harness))
+        });
+        for s in daily_order {
             out.push('\n');
             let prov_tag = if s.provider.is_empty() {
                 String::new()
@@ -2402,5 +2440,39 @@ mod tests {
         assert!(txt.contains("gemini-4-neon-high"));
         assert!(txt.contains("+20% ▲"));
         assert!(txt.contains("2026-12-08"));
+    }
+
+    #[test]
+    fn model_sort_key_groups_effort_variants_together() {
+        let mut names = vec![
+            "gemini-4-neon-high",
+            "gemini-4-carbon-high",
+            "gemini-4-hydrogen-tiered-xhigh",
+            "claude-sonnet-5-5-high",
+            "gemini-4-neon-medium",
+            "gemini-4-hydrogen-low",
+            "claude-sonnet-5-5",
+            "gemini-4-carbon-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-medium",
+        ];
+        names.sort_by_key(|m| model_sort_key(m));
+        assert_eq!(
+            names,
+            vec![
+                "claude-sonnet-5-5",
+                "claude-sonnet-5-5-high",
+                "gemini-4-carbon-medium",
+                "gemini-4-carbon-high",
+                "gemini-4-hydrogen-low",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-hydrogen-high",
+                "gemini-4-hydrogen-tiered-high",
+                "gemini-4-hydrogen-tiered-xhigh",
+                "gemini-4-neon-medium",
+                "gemini-4-neon-high",
+            ]
+        );
     }
 }

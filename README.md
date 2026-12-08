@@ -54,7 +54,7 @@ search-sessions speed --harness claude --since 30d
 search-sessions speed --sort ttft --json     # structured JSON for scripts or menubar widgets
 ```
 
-Flags: `--since <14d|30d|all|date>`, `--until <date>`, `--harness <claude|codex|agy|omp>` (repeatable), `--model <substr>`, `--daily`, `--sort <decode|steps|ttft|recent>`, `--min-steps <n>`, `--color <auto|always|never>`, `--no-sync`, `--json`.
+Flags: `--since <14d|30d|all|date>`, `--until <date>`, `--harness <claude|codex|agy|omp>` (repeatable), `--model <substr>`, `--daily`, `--sort <decode|model|steps|ttft|recent>`, `--min-steps <n>`, `--color <auto|always|never>`, `--no-sync`, `--json`.
 
 ## Quick start
 
